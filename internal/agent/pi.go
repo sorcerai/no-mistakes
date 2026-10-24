@@ -57,7 +57,7 @@ func (a *piAgent) Run(ctx context.Context, opts RunOpts) (*Result, error) {
 
 func (a *piAgent) Close() error { return nil }
 
-func (a *piAgent) runOnce(ctx context.Context, opts RunOpts, strict bool) (*Result, error) {
+func (a *piAgent) runOnce(ctx context.Context, opts RunOpts, strict bool) (_ *Result, runErr error) {
 	if opts.Session != nil && opts.Session.ID != "" && !isPiSessionID(opts.Session.ID) {
 		// Pi accepts a path or partial UUID for --session. no-mistakes persists
 		// only the full UUID that Pi minted, so corrupt local metadata cannot
@@ -104,6 +104,11 @@ func (a *piAgent) runOnce(ctx context.Context, opts RunOpts, strict bool) (*Resu
 	}()
 
 	pp := &piParser{onChunk: opts.OnChunk}
+	defer func() {
+		if runErr != nil && pp.replayUnsafe {
+			runErr = fmt.Errorf("%w: %w", ErrReplayUnsafe, runErr)
+		}
+	}()
 	if err := pp.parse(ctx, started.stdout); err != nil {
 		err = started.waitAfterParseError(err)
 		stderrWG.Wait()
@@ -315,6 +320,9 @@ type piParser struct {
 	seenUsage      map[string]struct{}
 	assistantError string
 	outputTools    map[string]string
+	// Any tool other than the output tool may have changed the worktree, so a
+	// fresh invocation must not replay the prompt. Unnamed tools fail closed.
+	replayUnsafe bool
 }
 
 func (p *piParser) parse(ctx context.Context, r io.Reader) error {
@@ -368,6 +376,9 @@ func (p *piParser) handleEvent(event map[string]any) {
 		p.rememberAgentEnd(event["messages"])
 	case "tool_execution_end":
 		p.rememberOutputTool(event)
+	}
+	if strings.HasPrefix(typ, "tool_execution_") && event["toolName"] != piOutputTool {
+		p.replayUnsafe = true
 	}
 }
 

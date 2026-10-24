@@ -168,7 +168,7 @@ If no entry is available, the gate fails before its first pipeline step.
 If a pipeline invocation fails because that agent process cannot start or exits with an error, no-mistakes retries that invocation with the next available fallback.
 Fallback candidates share the invocation's existing bounded context and use only its remaining time; once that context expires or is cancelled, no further candidate is announced or started.
 Structured findings and schema/output validation problems do not trigger fallback.
-Cancellation and deadlines never trigger fallback. For Codex, an observed tool start, completed tool, or assistant answer also prevents automatic retry and fallback: replaying the prompt in a fresh invocation could repeat work already performed. Malformed records and unknown activity types fail closed; planning, reasoning, and error notices alone do not block replay. A quota failure before work can still fall through to the next configured agent.
+Cancellation and deadlines never trigger fallback. For Codex, an observed tool start, completed tool, or assistant answer also prevents automatic retry and fallback: replaying the prompt in a fresh invocation could repeat work already performed. Malformed records and unknown activity types fail closed; planning, reasoning, and error notices alone do not block replay. For Pi, any tool execution other than its final output tool does the same, for its own transient retries too. A quota failure before work can still fall through to the next configured agent, including through quota-aware routing.
 
 ### acpx_path
 
