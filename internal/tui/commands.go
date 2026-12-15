@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"runtime"
@@ -9,8 +10,10 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/kunchenguid/no-mistakes/internal/branchsync"
+	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
+	"github.com/kunchenguid/no-mistakes/internal/runenv"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
@@ -73,8 +76,27 @@ func (m Model) rerunCmd(requestID uint64) tea.Cmd {
 	branch := m.run.Branch
 	previousRunID := m.run.ID
 	return func() tea.Msg {
+		if err := m.client.RequireTranscriptHomes(); err != nil {
+			return rerunErrMsg{err: err, requestID: requestID}
+		}
+		if err := m.client.RequireCommitIdentity(); err != nil {
+			return rerunErrMsg{err: err, requestID: requestID}
+		}
+		service, closeFn, err := branchsync.OpenCurrent()
+		if err != nil {
+			return rerunErrMsg{err: err, requestID: requestID}
+		}
+		defer closeFn()
+		if service.Repo.ID != repoID {
+			return rerunErrMsg{err: fmt.Errorf("rerun from a checkout of the run's repository"), requestID: requestID}
+		}
+		identity, err := git.CaptureCommitIdentity(context.Background(), service.WorkDir)
+		if err != nil {
+			return rerunErrMsg{err: err, requestID: requestID}
+		}
+		homes := runenv.CaptureTranscriptHomes()
 		var rerun ipc.RerunResult
-		if err := m.client.Call(ipc.MethodRerun, &ipc.RerunParams{RepoID: repoID, Branch: branch, PreviousRunID: previousRunID}, &rerun); err != nil {
+		if err := m.client.Call(ipc.MethodRerun, &ipc.RerunParams{CommitIdentity: &identity, TranscriptHomes: homes, RepoID: repoID, Branch: branch, PreviousRunID: previousRunID}, &rerun); err != nil {
 			return rerunErrMsg{err: err, requestID: requestID}
 		}
 		var result ipc.GetRunResult
@@ -104,7 +126,29 @@ func (m Model) maybeAutoApproveCmd() tea.Cmd {
 	if step == nil || m.yoloApproved[step.StepName] {
 		return nil
 	}
+	if pipeline.HasReviewFixRoundLimit(m.stepFindings[step.StepName]) {
+		return nil
+	}
 	if pipeline.HasProtectedPathRefusal(m.stepFindings[step.StepName]) || pipeline.HasUnvalidatedWorkRefusal(m.stepFindings[step.StepName]) {
+		return nil
+	}
+	// Only an answer settles an open review question, so yolo has no standing
+	// consent to give - exactly as --yes does not. Without this, the question
+	// is an ask-user finding on the ordinary channel, so
+	// stepHasActionableFindings counts it, resetFindingSelection selects it,
+	// and the FIXER is handed the question text as work; the rereview re-emits
+	// the still-open question and the fix_review gate is then approved as
+	// already-fixed. A human's own approve or fix keypress stays allowed, which
+	// is why the guard is here and not in respondCmd.
+	if pipeline.HasUnansweredReviewQuestion(m.stepFindings[step.StepName]) {
+		return nil
+	}
+	// Same standing-consent rule for the gate that parks because the question
+	// history could not be read in full: answers are refused there, so nothing
+	// yolo can send settles it and the fixer would only be handed "decide this
+	// gate yourself". Keyed on the finding ID, which is the one predicate every
+	// automatic path reads.
+	if pipeline.HasUnreadableReviewQuestionHistory(m.stepFindings[step.StepName]) {
 		return nil
 	}
 	if !m.approvalReady(step) {
@@ -136,6 +180,7 @@ func (m Model) respondCmd(action types.ApprovalAction) tea.Cmd {
 	}
 	return func() tea.Msg {
 		params := &ipc.RespondParams{
+			Origin: types.ResponseOriginInteractive,
 			RunID:  m.runID,
 			Step:   step.StepName,
 			Action: action,
@@ -156,14 +201,44 @@ func (m Model) respondCmd(action types.ApprovalAction) tea.Cmd {
 					}
 				}
 			}
+			// Unchecked findings are explicit declines: an omission is never
+			// a decline, so every gate finding the operator did not select has
+			// to travel as one, or the daemon refuses the response.
+			params.IgnoreFindingIDs = m.unselectedFindingIDs(step.StepName)
 			if added := m.selectedUserAddedFindings(step.StepName); len(added) > 0 {
 				params.AddedFindings = append([]types.Finding(nil), added...)
 			}
 		}
 		var result ipc.RespondResult
-		err := m.client.Call(ipc.MethodRespond, params, &result)
-		if err != nil {
+		send := func() error {
+			result = ipc.RespondResult{}
+			return m.client.Call(ipc.MethodRespond, params, &result)
+		}
+		if err := send(); err != nil {
 			return errMsg{err}
+		}
+		if !result.OK && len(result.DeclinedEarlierFix) > 0 {
+			// The operator left unchecked a finding an earlier round of this
+			// step already chose to fix. Reverting an applied fix is out of
+			// scope for a gate response, so retry once with those findings
+			// omitted: unchecked here means "leave it alone", and the earlier
+			// fix is what leaving it alone keeps.
+			params.IgnoreFindingIDs = withoutIDs(params.IgnoreFindingIDs, result.DeclinedEarlierFix)
+			if err := send(); err != nil {
+				return errMsg{err}
+			}
+		}
+		if !result.OK {
+			// The daemon refused the response (the gate stays parked): show
+			// what it named rather than silently dropping the keypress.
+			message := result.Refusal
+			if message == "" {
+				message = "the daemon refused the response"
+			}
+			if result.Help != "" {
+				message = message + " - " + result.Help
+			}
+			return errMsg{errors.New(message)}
 		}
 		return nil
 	}

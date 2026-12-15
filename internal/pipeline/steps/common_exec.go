@@ -1,12 +1,15 @@
 package steps
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/kunchenguid/no-mistakes/internal/git"
@@ -164,7 +167,7 @@ func stepCmdContext(sctx *pipeline.StepContext, ctx context.Context, name string
 	cmd := exec.CommandContext(ctx, resolved, args...)
 	cmd.Dir = sctx.WorkDir
 	winproc.Harden(cmd)
-	if env := stepEnvironment(sctx); env != nil {
+	if env := pipelineCommandEnvironment(sctx); env != nil {
 		cmd.Env = env
 	}
 	if missingFromPath {
@@ -173,7 +176,7 @@ func stepCmdContext(sctx *pipeline.StepContext, ctx context.Context, name string
 	return cmd
 }
 
-func stepEnvironment(sctx *pipeline.StepContext) []string {
+func pipelineCommandEnvironment(sctx *pipeline.StepContext) []string {
 	var env []string
 	if len(sctx.Env) > 0 {
 		env = mergeEnv(sctx.Env)
@@ -182,6 +185,10 @@ func stepEnvironment(sctx *pipeline.StepContext) []string {
 		env = sctx.ForgeContext.Environment.Apply(env)
 	}
 	return env
+}
+
+func configuredCommandEnvironment(sctx *pipeline.StepContext) []string {
+	return git.SubprocessEnvironment(pipelineCommandEnvironment(sctx))
 }
 
 // stepGitRun runs git with the StepContext's environment plus the standard
@@ -194,17 +201,54 @@ func stepGitRun(sctx *pipeline.StepContext, args ...string) (string, error) {
 
 // stepGitRunRaw preserves NUL-delimited paths and porcelain status columns.
 func stepGitRunRaw(sctx *pipeline.StepContext, args ...string) (string, error) {
+	return stepGitRunCapturing(sctx, false, args...)
+}
+
+// stepGitRunCapturing is stepGitRunRaw that can append the failed command's
+// stdout to the error, for pushes whose pre-push hook prints its diagnosis there.
+func stepGitRunCapturing(sctx *pipeline.StepContext, withStdoutInError bool, args ...string) (string, error) {
 	cmd := stepCmd(sctx, "git", args...)
-	cmd.Env = git.NonInteractiveEnvFrom(cmd.Env, sctx.WorkDir)
+	cmd.Env = git.NonInteractiveEnvFrom(git.ApplyCommitIdentity(sctx.Ctx, cmd.Env), sctx.WorkDir)
+	return stepGitOutput(cmd, withStdoutInError)
+}
+
+func stepGitOutput(cmd *exec.Cmd, withStdoutInError bool) (string, error) {
 	out, err := cmd.Output()
 	if err != nil {
 		stderr := ""
 		if ee, ok := err.(*exec.ExitError); ok {
 			stderr = strings.TrimSpace(string(ee.Stderr))
 		}
-		return "", fmt.Errorf("git %s: %w: %s", safeurl.RedactText(strings.Join(args, " ")), err, safeurl.RedactText(stderr))
+		if stdout := strings.TrimSpace(string(out)); withStdoutInError && stdout != "" {
+			stderr = stdout + "\n" + stderr
+		}
+		return "", fmt.Errorf("git %s: %w: %s", safeurl.RedactText(strings.Join(cmd.Args[1:], " ")), err, safeurl.RedactText(strings.TrimSpace(stderr)))
 	}
 	return string(out), nil
+}
+
+// stepGitRunTree is stepGitRun for a read that only its context deadline can
+// end, such as ls-remote against a peer that never answers. cmd.Output returns
+// after every process holding its pipes has exited, and cancelling the context
+// kills git alone: a transport helper it started (ssh, git-remote-https, or the
+// real git.exe behind the cmd\git.exe launcher on Windows) keeps the pipes open
+// and the read hangs. shellenv ends the whole process tree on cancellation.
+func stepGitRunTree(sctx *pipeline.StepContext, args ...string) (string, error) {
+	return stepGitRunTreeWithEnv(sctx, shellenv.ConfigureShellCommand, nil, args...)
+}
+
+func stepGitRunTreeWithEnv(sctx *pipeline.StepContext, configure func(*exec.Cmd), extraEnv []string, args ...string) (string, error) {
+	cmd := stepCmd(sctx, "git", args...)
+	cmd.Env = append(git.NonInteractiveEnvFrom(git.ApplyCommitIdentity(sctx.Ctx, cmd.Env), sctx.WorkDir), extraEnv...)
+	// OutputShellCommand never fills ExitError.Stderr, so capture it here.
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	configure(cmd)
+	out, err := shellenv.OutputShellCommand(cmd)
+	if err != nil {
+		return "", fmt.Errorf("git %s: %w: %s", safeurl.RedactText(strings.Join(args, " ")), err, safeurl.RedactText(strings.TrimSpace(stderr.String())))
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func stepGitHeadSHA(sctx *pipeline.StepContext) (string, error) {
@@ -221,7 +265,7 @@ func stepGitPush(sctx *pipeline.StepContext, remote, ref, expectedSHA string, fo
 		}
 	}
 	args = append(args, "HEAD:"+ref)
-	_, err := stepGitRun(sctx, args...)
+	_, err := stepGitRunCapturing(sctx, true, args...)
 	return err
 }
 
@@ -239,7 +283,7 @@ func stepGitPushCommit(sctx *pipeline.StepContext, remote, commitSHA, ref, expec
 		}
 	}
 	args = append(args, commitSHA+":"+ref)
-	_, err := stepGitRun(sctx, args...)
+	_, err := stepGitRunCapturing(sctx, true, args...)
 	return err
 }
 
@@ -298,7 +342,7 @@ func runShellCommand(ctx context.Context, dir, cmdStr string) (string, int, erro
 }
 
 func runStepShellCommand(sctx *pipeline.StepContext, cmdStr string) (string, int, error) {
-	return runShellCommandWithProcessEnv(sctx.Ctx, sctx.WorkDir, stepEnvironment(sctx), cmdStr)
+	return runShellCommandWithProcessEnv(sctx.Ctx, sctx.WorkDir, configuredCommandEnvironment(sctx), cmdStr)
 }
 
 func runShellCommandWithEnv(ctx context.Context, dir string, env []string, cmdStr string) (string, int, error) {
@@ -309,23 +353,50 @@ func runShellCommandWithEnv(ctx context.Context, dir string, env []string, cmdSt
 }
 
 func runShellCommandWithProcessEnv(ctx context.Context, dir string, env []string, cmdStr string) (string, int, error) {
+	return runShellCommandWithPriority(ctx, dir, env, cmdStr, 0)
+}
+
+func runShellCommandWithPriority(ctx context.Context, dir string, env []string, cmdStr string, nice int) (string, int, error) {
+	return runShellCommandWithInput(ctx, dir, env, cmdStr, nice, nil)
+}
+
+// runStepShellCommandWithInput is runStepShellCommand with stdin fed from
+// input, for commands that read the value they check from stdin.
+func runStepShellCommandWithInput(sctx *pipeline.StepContext, ctx context.Context, cmdStr, input string) (string, int, error) {
+	return runShellCommandWithInput(ctx, sctx.WorkDir, configuredCommandEnvironment(sctx), cmdStr, 0, strings.NewReader(input))
+}
+
+func runShellCommandWithInput(ctx context.Context, dir string, env []string, cmdStr string, nice int, stdin io.Reader) (string, int, error) {
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
 		cmd = exec.CommandContext(ctx, "cmd.exe", "/c", cmdStr)
 	} else {
-		cmd = exec.CommandContext(ctx, "sh", "-c", cmdStr)
+		cmd = exec.CommandContext(ctx, "sh", "-c", shellenv.OwnOOMScoreScript(cmdStr))
 	}
-	shellenv.ConfigureShellCommand(cmd)
+	if nice != 0 {
+		if nice < 0 || nice > 19 || runtime.GOOS == "windows" {
+			return "", -1, fmt.Errorf("unsupported command niceness %d on %s", nice, runtime.GOOS)
+		}
+		if cmd.Err != nil {
+			return "", -1, cmd.Err
+		}
+		// Run the already-resolved shell under nice with the same arguments.
+		cmd = exec.CommandContext(ctx, "nice", append([]string{"-n", strconv.Itoa(nice), cmd.Path}, cmd.Args[1:]...)...)
+	}
+	shellenv.ConfigureCooperativeShellCommand(cmd)
 	cmd.Dir = dir
 	if env != nil {
 		cmd.Env = env
+	}
+	if stdin != nil {
+		cmd.Stdin = stdin
 	}
 	out, err := shellenv.CombinedOutputShellCommand(cmd)
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			return string(out), ee.ExitCode(), nil
 		}
-		return "", -1, fmt.Errorf("run command %q: %w", cmdStr, err)
+		return string(out), -1, fmt.Errorf("run command %q: %w", cmdStr, err)
 	}
 	return string(out), 0, nil
 }

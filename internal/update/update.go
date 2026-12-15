@@ -7,11 +7,13 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/buildinfo"
 	"github.com/kunchenguid/no-mistakes/internal/daemon"
+	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
 )
 
@@ -33,7 +35,9 @@ var daemonIsRunning = daemon.IsRunning
 var daemonExecutablePath = runningDaemonExecutablePath
 var daemonStop = daemon.Stop
 var daemonStart = daemon.Start
+var daemonStartExecutable = runDaemonStart
 var windowsExecutablePathForPID = defaultWindowsExecutablePathForPID
+var nixStoreDir = "/nix/store"
 
 type platformSpec struct {
 	GOOS   string
@@ -53,20 +57,33 @@ type updater struct {
 	stderr             io.Writer
 	now                func() time.Time
 	spawnBackground    func(currentVersion string) error
-	resetDaemon        func() error
+	resetDaemon        func(daemonExpected bool) error
+	restartStatus      func() (*ipc.RestartStatusResult, error)
+	scheduleRestart    func() (*ipc.RestartStatusResult, error)
 	paths              *paths.Paths
 	disableBackground  bool
+	nixStoreInstall    bool
 	noColor            bool
 	includePrereleases bool
 	assumeYes          bool
 	force              bool
+	// whenIdle is the --when-idle request. restartWhenIdle is set when it was
+	// requested and the running daemon can wait: the update then installs the
+	// new version and schedules the daemon's restart instead of restarting it
+	// now.
+	whenIdle        bool
+	restartWhenIdle bool
+	runsWereActive  bool
 }
 
 type RunOptions struct {
 	Beta  bool
 	Yes   bool
 	Force bool
-	Stdin io.Reader
+	// WhenIdle lets active runs finish on the current version and restarts
+	// the daemon on the new one once no run is executing.
+	WhenIdle bool
+	Stdin    io.Reader
 }
 
 func Run(ctx context.Context, stdout, stderr io.Writer, opts RunOptions) error {
@@ -77,6 +94,7 @@ func Run(ctx context.Context, stdout, stderr io.Writer, opts RunOptions) error {
 	u.includePrereleases = opts.Beta
 	u.assumeYes = opts.Yes
 	u.force = opts.Force
+	u.whenIdle = opts.WhenIdle
 	if opts.Stdin != nil {
 		u.stdin = opts.Stdin
 	}
@@ -128,16 +146,24 @@ func defaultUpdater(stdout, stderr io.Writer) (*updater, error) {
 		httpClient:      &http.Client{Timeout: 30 * time.Second},
 		cachePath:       p.UpdateCheckFile(),
 		executablePath:  execPath,
+		nixStoreInstall: inNixStore(execPath),
 		stdin:           os.Stdin,
 		stdout:          stdout,
 		stderr:          stderr,
 		now:             time.Now,
 		paths:           p,
 		spawnBackground: defaultSpawnBackground,
-		resetDaemon: func() error {
-			return defaultResetDaemon(p)
+		resetDaemon: func(daemonExpected bool) error {
+			return defaultResetDaemon(p, daemonExpected, execPath)
 		},
+		restartStatus:   func() (*ipc.RestartStatusResult, error) { return daemon.RestartStatus(p) },
+		scheduleRestart: func() (*ipc.RestartStatusResult, error) { return daemon.ScheduleRestart(p) },
 	}, nil
+}
+
+func inNixStore(path string) bool {
+	rel, err := filepath.Rel(nixStoreDir, resolveExecutablePath(path))
+	return err == nil && rel != "." && filepath.IsLocal(rel)
 }
 
 func (u *updater) refreshCache(ctx context.Context) error {
@@ -152,7 +178,7 @@ func (u *updater) refreshCache(ctx context.Context) error {
 }
 
 func (u *updater) maybeNotifyAndCheck(args []string) {
-	if u.disableBackground || isDevVersion(u.currentVersion) || os.Getenv(noUpdateCheckEnv) == "1" {
+	if u.disableBackground || u.nixStoreInstall || isDevVersion(u.currentVersion) || os.Getenv(noUpdateCheckEnv) == "1" {
 		return
 	}
 	// Informational commands must be side-effect-free probes: `update` and the
@@ -175,7 +201,7 @@ func (u *updater) maybeNotifyAndCheck(args []string) {
 }
 
 func (u *updater) cachedLatestVersion() string {
-	if u == nil || u.disableBackground || isDevVersion(u.currentVersion) || os.Getenv(noUpdateCheckEnv) == "1" {
+	if u == nil || u.disableBackground || u.nixStoreInstall || isDevVersion(u.currentVersion) || os.Getenv(noUpdateCheckEnv) == "1" {
 		return ""
 	}
 	cache := readCache(u.cachePath)
@@ -194,6 +220,10 @@ func (u *updater) run(ctx context.Context) error {
 		fmt.Fprintf(u.stdoutWriter(), "self-update unavailable for development builds (%s)\n", u.currentVersion)
 		return nil
 	}
+	if u.nixStoreInstall {
+		fmt.Fprintf(u.stdoutWriter(), "self-update unavailable for Nix installs; upgrade through Nix (for example `nix profile upgrade %s`), then run `%s daemon restart`\n", u.appName, u.appName)
+		return nil
+	}
 	plan, err := u.checkLatest(ctx)
 	if err != nil {
 		return err
@@ -205,6 +235,10 @@ func (u *updater) run(ctx context.Context) error {
 		fmt.Fprintf(u.stdoutWriter(), "%s is already up to date (%s)\n", u.appName, u.currentVersion)
 		return nil
 	}
+	// Read before the active-runs check: with --when-idle it probes whether the
+	// daemon is running, which clears a dead daemon's stale socket and PID
+	// file, and the reset must still restart that daemon.
+	daemonExpected := u.paths != nil && daemonArtifactsExist(u.paths)
 	if err := u.confirmActiveRunsBeforeUpdate(); err != nil {
 		return err
 	}
@@ -238,8 +272,16 @@ func (u *updater) run(ctx context.Context) error {
 	if err := replaceExecutable(u.executablePath, binaryData); err != nil {
 		return err
 	}
+	if u.restartWhenIdle {
+		status, err := u.scheduleRestart()
+		if err != nil {
+			return fmt.Errorf("updated %s to %s, but could not schedule the daemon restart: %w; run `%s daemon restart --when-idle`", u.appName, plan.LatestVersion, err, u.appName)
+		}
+		fmt.Fprintf(u.stdoutWriter(), "updated %s from %s to %s; %s\n", u.appName, u.currentVersion, plan.LatestVersion, daemon.DescribeScheduledRestart(status))
+		return nil
+	}
 	if u.resetDaemon != nil {
-		if err := u.resetDaemon(); err != nil {
+		if err := u.resetDaemon(daemonExpected); err != nil {
 			var resetErr *daemonResetError
 			if errors.As(err, &resetErr) && resetErr.daemonOffline {
 				return fmt.Errorf("updated %s to %s, but daemon is offline: %w", u.appName, plan.LatestVersion, err)

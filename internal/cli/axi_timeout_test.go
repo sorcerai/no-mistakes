@@ -21,6 +21,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
 	"github.com/kunchenguid/no-mistakes/internal/types"
+	"github.com/spf13/cobra"
 )
 
 func TestAxiWaitFlagDefaultIsEightMinutes(t *testing.T) {
@@ -32,8 +33,41 @@ func TestAxiWaitFlagDefaultIsEightMinutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runWait != 8*time.Minute || respondWait != 8*time.Minute {
-		t.Fatalf("run=%s respond=%s, want 8m on both", runWait, respondWait)
+	answerWait, err := newAxiAnswerCmd().Flags().GetDuration("wait")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runWait != 8*time.Minute || respondWait != 8*time.Minute || answerWait != 8*time.Minute {
+		t.Fatalf("run=%s respond=%s answer=%s, want 8m on all", runWait, respondWait, answerWait)
+	}
+}
+
+func TestAxiWaitElapsedReattachHint(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		wait time.Duration
+		want string
+	}{
+		{"default", defaultAxiWait, "Re-run `no-mistakes axi run` to reattach for another 8m0s"},
+		{"long", 6 * time.Hour, "Re-run `no-mistakes axi run --wait 6h0m0s` to reattach for another 6h0m0s"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			cmd := &cobra.Command{}
+			cmd.SetOut(&out)
+			err := emitAxiWaitElapsed(cmd, tt.wait, "no-mistakes axi run")
+			assertWaitElapsed(t, err, out.String(), tt.wait.String())
+			if !strings.Contains(out.String(), tt.want) {
+				t.Fatalf("missing reattach hint %q:\n%s", tt.want, out.String())
+			}
+			if tt.wait == defaultAxiWait {
+				const want = "error: wait of 8m0s elapsed while driving the run\n" +
+					"help[3]: This bounded hold ended; it is not a pipeline failure and does not mean the daemon is dead.,Run `no-mistakes axi status` to inspect progress,Re-run `no-mistakes axi run` to reattach for another 8m0s\n"
+				if out.String() != want {
+					t.Fatalf("default wait output changed:\ngot:  %q\nwant: %q", out.String(), want)
+				}
+			}
+		})
 	}
 }
 
@@ -84,7 +118,10 @@ func TestDriveRun_SlowGetRunRetriesAfterHealthProbe(t *testing.T) {
 }
 
 func TestDriveRun_GetRunRPCErrorIsNotRetried(t *testing.T) {
-	setDriveGetRunTimeout(t, 60*time.Millisecond)
+	// The deadline is generous so the immediate RPC error always wins the race
+	// on a loaded runner; a short one let the attempt time out first and take
+	// the slow-reply health probe this test asserts never happens.
+	setDriveGetRunTimeout(t, 10*time.Second)
 
 	var healthCalls atomic.Int32
 	socketPath := filepath.Join(makeSocketSafeTempDir(t), "rpc-fail.sock")
@@ -147,6 +184,9 @@ func TestAxiRun_WaitElapsedAgainstLiveIdleDaemon(t *testing.T) {
 	out, err := executeCmd("axi", "run", "--wait", "250ms")
 	elapsed := time.Since(started)
 	assertWaitElapsed(t, err, out, "250ms")
+	if !strings.Contains(out, "Re-run `no-mistakes axi run --wait 250ms`") {
+		t.Fatalf("reattach hint lost the caller's wait:\n%s", out)
+	}
 	if elapsed > 3*time.Second {
 		t.Fatalf("bounded wait took %s, want return near 250ms", elapsed)
 	}
@@ -166,7 +206,7 @@ func TestAxiRespond_WaitElapsedAfterSubmissionReattachesWithoutRespondingAgain(t
 	if !responded.Load() {
 		t.Fatal("response was not submitted before the wait elapsed")
 	}
-	if !strings.Contains(out, "Re-run `no-mistakes axi run`") {
+	if !strings.Contains(out, "Re-run `no-mistakes axi run --wait 3s`") {
 		t.Fatalf("post-response timeout did not provide a non-mutating reattach command:\n%s", out)
 	}
 	if strings.Contains(out, "Re-run `no-mistakes axi respond") {
@@ -343,6 +383,11 @@ func TestNoMistakesBinary_WaitAndSlowDaemon(t *testing.T) {
 type axiTimeoutOpts struct {
 	responded *atomic.Bool
 	subscribe ipc.StreamHandlerFunc
+	// answer, when set, serves the daemon's answer-review-question call.
+	answer func() *ipc.AnswerReviewQuestionResult
+	// respond, when set, replaces the default respond handler so a test can
+	// return the refusals and recorded dispositions the CLI has to render.
+	respond func(context.Context, json.RawMessage) (interface{}, error)
 }
 
 type axiTimeoutFixture struct {
@@ -468,10 +513,17 @@ func newAxiTimeoutFixture(t *testing.T, opts axiTimeoutOpts) *axiTimeoutFixture 
 		}
 		return &ipc.GetActiveRunResult{Run: run}, nil
 	})
-	if opts.responded != nil {
+	if opts.respond != nil {
+		srv.Handle(ipc.MethodRespond, opts.respond)
+	} else if opts.responded != nil {
 		srv.Handle(ipc.MethodRespond, func(context.Context, json.RawMessage) (interface{}, error) {
 			opts.responded.Store(true)
 			return &ipc.RespondResult{OK: true}, nil
+		})
+	}
+	if opts.answer != nil {
+		srv.Handle(ipc.MethodAnswerReview, func(context.Context, json.RawMessage) (interface{}, error) {
+			return opts.answer(), nil
 		})
 	}
 	var getRunCalls atomic.Int32
@@ -502,8 +554,11 @@ func hangSubscribe(ctx context.Context, _ json.RawMessage) (ipc.StreamFunc, erro
 
 func startIPCServer(t *testing.T, srv *ipc.Server, socketPath string) {
 	t.Helper()
+	if err := srv.Listen(socketPath); err != nil {
+		t.Fatalf("listen for fake daemon: %v", err)
+	}
 	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Serve(socketPath) }()
+	go func() { errCh <- srv.ServeReady() }()
 	t.Cleanup(func() {
 		srv.Close()
 		select {
@@ -512,7 +567,6 @@ func startIPCServer(t *testing.T, srv *ipc.Server, socketPath string) {
 			t.Error("fake daemon did not stop")
 		}
 	})
-	dialReady(t, socketPath).Close()
 }
 
 func dialReady(t *testing.T, socketPath string) *ipc.Client {

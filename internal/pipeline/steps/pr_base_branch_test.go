@@ -10,9 +10,42 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/db"
+	"github.com/kunchenguid/no-mistakes/internal/integration"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/scm"
 )
+
+func TestResumeStampDoesNotEnforceAnImmutableLiveBase(t *testing.T) {
+	for _, selected := range []bool{false, true} {
+		name := "origin"
+		if selected {
+			name = "integration"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir, base, head := setupGitRepo(t)
+			sctx := newTestContextWithDBRecords(t, nil, dir, base, head, config.Commands{})
+			sctx.Config.RerunResume = true
+			sctx.Config.ReplayGlobalYAML, sctx.Config.ReplayRepoYAML = []byte("global"), []byte("repo")
+			branch := "release"
+			sctx.Run.PRBaseBranch = &branch
+			ensureLocalBranch(t, dir, branch, base)
+			if selected {
+				sctx.Run.Integration = &integration.Destination{Remote: "origin", URL: dir, TransportURL: dir, DefaultBranch: "main", Key: "0123456789abcdef"}
+			}
+			if got, err := resolveBranchBaseSHA(sctx.Ctx, sctx, sctx.Run.BaseSHA, branch); err != nil || got != base {
+				t.Fatalf("initial base = %q, %v; want %s", got, err, base)
+			}
+			first := *sctx.ValidationStamp
+			gitCmd(t, dir, "update-ref", "refs/heads/release", head)
+			if got, err := resolveBranchBaseSHA(sctx.Ctx, sctx, sctx.Run.BaseSHA, branch); err != nil || got != head {
+				t.Fatalf("live turn rejected new base: %q, %v; want %s", got, err, head)
+			}
+			if first.BaseRef != branch || first.BaseSHA != base || sctx.ValidationStamp.BaseRef != branch || sctx.ValidationStamp.BaseSHA != head {
+				t.Fatalf("validation did not capture each turn's actual base: first=%+v latest=%+v", first, sctx.ValidationStamp)
+			}
+		})
+	}
+}
 
 func TestEffectivePRBaseBranch_PerRunOverrideWinsOverRepoConfig(t *testing.T) {
 	t.Parallel()
@@ -66,9 +99,10 @@ func TestValidateRunPRBaseBranchName_RejectsInvalidBranch(t *testing.T) {
 func TestPRStep_UsesPerRunBaseBranch(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
+	ensureLocalBranch(t, dir, "epic/feature", baseSHA)
 	env, logFile := fakeGH(t, "")
 
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
+	sctx := newPRTestContext(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
 	sctx.Config.PR.BaseBranch = "develop"
 	runBase := "epic/feature"
@@ -90,9 +124,10 @@ func TestPRStep_UsesPerRunBaseBranch(t *testing.T) {
 func TestPRStep_PerRunBaseBranchOverridesRepoConfig(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
+	ensureLocalBranch(t, dir, "epic/feature", baseSHA)
 	env, logFile := fakeGH(t, "")
 
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
+	sctx := newPRTestContext(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
 	sctx.Config.PR.BaseBranch = "develop"
 	runBase := "epic/feature"
@@ -114,9 +149,10 @@ func TestPRStep_PerRunBaseBranchOverridesRepoConfig(t *testing.T) {
 func TestPRStep_RetargetsExistingPRWhenPerRunBaseDiffers(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
+	ensureLocalBranch(t, dir, "epic/feature", baseSHA)
 	env, logFile := fakeGHWithBase(t, "https://github.com/test/repo/pull/42", "develop")
 
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
+	sctx := newPRTestContext(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
 	runBase := "epic/feature"
 	sctx.Run.PRBaseBranch = &runBase
@@ -148,7 +184,7 @@ func TestPRStep_RepoConfigChangeDoesNotRetargetExistingPR(t *testing.T) {
 	dir, baseSHA, headSHA := setupGitRepo(t)
 	env, logFile := fakeGHWithBase(t, "https://github.com/test/repo/pull/42", "develop")
 
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
+	sctx := newPRTestContext(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
 	sctx.Config.PR.BaseBranch = "main"
 
@@ -232,9 +268,10 @@ func TestRetargetExistingPRIfNeeded_MatchingIdentityRetargets(t *testing.T) {
 func TestPRStep_PrefersPersistedPRWhenFindPRReturnsSibling(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
+	ensureLocalBranch(t, dir, "epic/feature", baseSHA)
 	env, logFile := fakeGHWithBase(t, "https://github.com/test/repo/pull/99", "develop")
 
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
+	sctx := newPRTestContext(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
 	runBase := "epic/feature"
 	sctx.Run.PRBaseBranch = &runBase
@@ -250,10 +287,10 @@ func TestPRStep_PrefersPersistedPRWhenFindPRReturnsSibling(t *testing.T) {
 		t.Fatal(readErr)
 	}
 	ghLog := string(logData)
-	if strings.Contains(ghLog, "pr edit 99") {
+	if strings.Contains(ghLog, "pulls/99") {
 		t.Fatalf("sibling FindPR hit must not be mutated, got:\n%s", ghLog)
 	}
-	if !strings.Contains(ghLog, "pr edit 42") {
+	if !strings.Contains(ghLog, "pulls/42") {
 		t.Fatalf("expected persisted PR #42 to be updated, got:\n%s", ghLog)
 	}
 	if strings.Contains(ghLog, "pr create") {
@@ -389,7 +426,7 @@ func TestPRStep_SkipsWhenBranchEqualsPerRunBase(t *testing.T) {
 	dir, baseSHA, headSHA := setupGitRepo(t)
 	env, _ := fakeGH(t, "")
 
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
+	sctx := newPRTestContext(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Env = env
 	sctx.Run.Branch = "epic/feature"
 	runBase := "epic/feature"
@@ -420,7 +457,7 @@ func TestCIStep_AutoFixStillPrefersExistingPRForgeBase(t *testing.T) {
 	developTip := gitCmd(t, dir, "rev-parse", "HEAD")
 	gitCmd(t, dir, "push", "origin", "develop")
 
-	sctx := newTestContext(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
+	sctx := newPRTestContext(t, &mockAgent{name: "test"}, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Repo.UpstreamURL = "https://github.com/test/repo.git"
 	sctx.Run.Branch = "refs/heads/feature"
 	runBase := "epic/feature"
@@ -482,7 +519,7 @@ func TestRebaseStep_UsesPerRunPRBaseBranch(t *testing.T) {
 	gitCmd(t, dir, "commit", "-m", "task")
 	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
 
-	sctx := newTestContextWithDBRecords(t, &mockAgent{name: "test"}, dir, epicSHA, headSHA, config.Commands{})
+	sctx := newPRTestContext(t, &mockAgent{name: "test"}, dir, epicSHA, headSHA, config.Commands{})
 	sctx.Run.Branch = "refs/heads/task"
 	sctx.Repo.UpstreamURL = upstream
 	sctx.Config.PR.BaseBranch = "main"

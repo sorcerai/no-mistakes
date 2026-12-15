@@ -34,14 +34,14 @@ func FormatIntentPushOption(intent string) string {
 }
 
 func FormatLaunchNoncePushOption(nonce string) string {
-	return formatOpaquePushOption(LaunchNoncePushOptionPrefix, nonce)
+	return FormatOpaquePushOption(LaunchNoncePushOptionPrefix, nonce)
 }
 
 func FormatValidationGenerationPushOption(generation string) string {
-	return formatOpaquePushOption(ValidationGenerationPushOptionPrefix, generation)
+	return FormatOpaquePushOption(ValidationGenerationPushOptionPrefix, generation)
 }
 
-func formatOpaquePushOption(prefix, value string) string {
+func FormatOpaquePushOption(prefix, value string) string {
 	if value == "" {
 		return ""
 	}

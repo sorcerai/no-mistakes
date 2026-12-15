@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/kunchenguid/no-mistakes/internal/scm"
 )
 
 func TestPRTemplateBitbucketVisibleAttestationUsesExistingConsumer(t *testing.T) {
@@ -19,7 +21,7 @@ func TestPRTemplateBitbucketVisibleAttestationUsesExistingConsumer(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	content, err = composeOwnedPRContent(parts, "", appendix, 0)
+	content, err = composeOwnedPRContent(parts, scm.ProviderBitbucket, "", appendix, 0, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,9 +74,11 @@ func TestPRTemplateBitbucketCreateReadbackUpdateAndPrePush(t *testing.T) {
 	defer server.Close()
 	sctx.Repo.UpstreamURL = "https://bitbucket.org/test/repo.git"
 	sctx.Env = fakeBitbucketEnv(server.URL)
+	assertNotice := capturePRProofNotice(t, sctx, "bitbucket")
 	if _, err := (&PRStep{}).Execute(sctx); err != nil {
 		t.Fatal(err)
 	}
+	assertNotice(body)
 	if !exists || !strings.Contains(body, "```text\n"+pipelineAttestationCommentPrefix) {
 		t.Fatal("no owned text declaration created")
 	}
@@ -87,9 +91,11 @@ func TestPRTemplateBitbucketCreateReadbackUpdateAndPrePush(t *testing.T) {
 	suffix := "\nCloses https://example.test/issues/9"
 	body = prefix + wrapPRAppendix(parts.appendix) + suffix
 	sctx.Config.PR.Template = ""
+	assertNotice = capturePRProofNotice(t, sctx, "bitbucket")
 	if _, err := (&PRStep{}).Execute(sctx); err != nil {
 		t.Fatal(err)
 	}
+	assertNotice(body)
 	newHead := strings.Repeat("bc", 20)
 	if err := attestHeadBeforePush(sctx, newHead, nil); err != nil {
 		t.Fatal(err)

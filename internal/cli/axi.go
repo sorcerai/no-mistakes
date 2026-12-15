@@ -13,7 +13,9 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
+	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/skill"
+	"github.com/kunchenguid/no-mistakes/internal/types"
 	"github.com/spf13/cobra"
 )
 
@@ -42,10 +44,15 @@ func newAxiCmd() *cobra.Command {
 
 	cmd.AddCommand(newAxiRunCmd())
 	cmd.AddCommand(newAxiRespondCmd())
+	cmd.AddCommand(newAxiAnswerCmd())
 	cmd.AddCommand(newAxiStatusCmd())
 	cmd.AddCommand(newAxiSyncCmd())
 	cmd.AddCommand(newAxiLogsCmd())
+	cmd.AddCommand(newAxiRoundsCmd())
+	cmd.AddCommand(newAxiPRVerifyCmd())
 	cmd.AddCommand(newAxiAbortCmd())
+	cmd.AddCommand(newAxiRetryCmd())
+	cmd.AddCommand(newAxiHandoffCmd())
 	return cmd
 }
 
@@ -64,6 +71,7 @@ type axiEnvOptions struct {
 	ensureDaemonConn                       bool
 	deferGlobalConfigErrorForRunningDaemon bool
 	explicitRunID                          string
+	readOnlyDB                             bool
 }
 
 func (e *axiEnv) close() {
@@ -92,7 +100,17 @@ func openAxiRunEnv() (*axiEnv, error) {
 }
 
 func openAxiEnvWithOptions(opts axiEnvOptions) (*axiEnv, error) {
-	p, d, err := openResources()
+	var p *paths.Paths
+	var d *db.DB
+	var err error
+	if opts.readOnlyDB {
+		p, err = paths.New()
+		if err == nil {
+			d, err = db.OpenReadOnly(p.DB())
+		}
+	} else {
+		p, d, err = openResources()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +167,7 @@ func openAxiEnvWithOptions(opts axiEnvOptions) (*axiEnv, error) {
 }
 
 func openAxiQueryEnv(explicitRunID string) (*axiEnv, error) {
-	return openAxiEnvWithOptions(axiEnvOptions{explicitRunID: strings.TrimSpace(explicitRunID)})
+	return openAxiEnvWithOptions(axiEnvOptions{explicitRunID: strings.TrimSpace(explicitRunID), readOnlyDB: true})
 }
 
 // runAxiHome renders the content-first home view: tool identity, repo, daemon
@@ -200,6 +218,8 @@ func runAxiHome(cmd *cobra.Command) error {
 	}
 
 	gated := false
+	gatedOnAnswers := false
+	gatedOnCoverage := false
 	hasBranchSync := false
 	if currentActive != nil {
 		steps, _ := env.d.GetStepsByRun(currentActive.ID)
@@ -212,6 +232,8 @@ func runAxiHome(cmd *cobra.Command) error {
 		}
 		if gate, ok := rv.awaitingStep(); ok {
 			gated = true
+			gatedOnAnswers = pipeline.HasUnansweredReviewQuestion(gate.FindingsJSON)
+			gatedOnCoverage = pipeline.CanContinueReviewCoverage(types.StepName(gate.Name), gate.FindingsJSON)
 			fields = append(fields, gateFields(gate)...)
 		}
 	} else if otherActive != nil {
@@ -237,6 +259,12 @@ func runAxiHome(cmd *cobra.Command) error {
 		if otherActive != nil {
 			help = append(help, fmt.Sprintf("Another active run is on %s; leave it alone unless you are working on that branch", otherActive.Branch))
 		}
+	case gatedOnAnswers:
+		// A review parked on its reviewer's own questions wants an answer, not
+		// a verdict: approving would discard the pass it paused.
+		help = append(help, "Run `no-mistakes axi answer --question <id> --answer \"<one of its options>\"` for each question in the gate; the reviewer resumes when none are open, and the answer that closes the last one follows the run to its next gate or outcome")
+	case gatedOnCoverage:
+		help = append(help, "Run `no-mistakes axi respond --action complete-coverage` to review only the remaining paths using stored coverage")
 	case gated:
 		help = append(help, "Run `no-mistakes axi respond --action approve` to clear the current gate")
 	default:

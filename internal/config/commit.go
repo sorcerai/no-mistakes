@@ -24,15 +24,28 @@ const (
 	maxFixMessagePlaceholders  = 16
 	maxFixMessageSubjectBytes  = 4096
 	maxBranchPatternBytes      = 1024
+	maxTrailers                = 16
+	maxTrailerBytes            = 1024
+	maxTrailerValueBytes       = 64
 )
+
+// unknownTrailerValue stands in for an agent or model the invocation did not
+// report, so a trailer still says which commits lack that evidence instead of
+// silently disappearing.
+const unknownTrailerValue = "unknown"
 
 // MaxFixMessageSummaryBytes bounds agent-provided fix summaries before rendering.
 const MaxFixMessageSummaryBytes = 4096
 
+// fixMessageEllipsis marks a summary cut to fit maxFixMessageSubjectBytes. It
+// counts toward the cap, so a truncated subject never exceeds it.
+const fixMessageEllipsis = "…"
+
 // CommitRaw is the YAML representation of auto-fix commit settings.
 type CommitRaw struct {
-	FixMessage    *string `yaml:"fix_message"`
-	BranchPattern *string `yaml:"branch_pattern"`
+	FixMessage    *string   `yaml:"fix_message"`
+	BranchPattern *string   `yaml:"branch_pattern"`
+	Trailers      *[]string `yaml:"trailers"`
 }
 
 type GlobalCommitRaw struct {
@@ -45,6 +58,13 @@ type Commit struct {
 	FixMessage        string
 	BranchPattern     string
 	BranchReplacement string
+	Trailers          []string
+}
+
+// TrailerData identifies the agent invocation that produced a commit's changes.
+type TrailerData struct {
+	Agent string
+	Model string
 }
 
 type fixMessageData struct {
@@ -56,6 +76,11 @@ type fixMessageData struct {
 func validateCommitRaw(raw CommitRaw) error {
 	if raw.BranchPattern != nil {
 		if _, err := compileBranchPattern(*raw.BranchPattern); err != nil {
+			return err
+		}
+	}
+	if raw.Trailers != nil {
+		if err := validateTrailers(*raw.Trailers); err != nil {
 			return err
 		}
 	}
@@ -194,6 +219,10 @@ func (c Commit) renderFixMessage(step types.StepName, summary, branch string, re
 		}
 	}
 	data := fixMessageData{Step: step, Summary: summary, Branch: branch}
+	data.Summary, err = fitFixMessageSummary(tmpl, data)
+	if err != nil {
+		return "", err
+	}
 	predictedBytes, err := predictFixMessageBytes(tmpl, data)
 	if err != nil {
 		return "", err
@@ -216,6 +245,77 @@ func (c Commit) renderFixMessage(step types.StepName, summary, branch string, re
 	message = strings.TrimSpace(message)
 	if message == "" {
 		return "", fmt.Errorf("commit.fix_message must render to a non-empty message")
+	}
+	return message, nil
+}
+
+// RenderCommitMessage renders the evidence-branch commit subject. An unset
+// test.evidence.commit_message keeps the built-in subject byte for byte.
+// A configured one follows commit.fix_message's template rules and limits,
+// with {{.Branch}} and {{.RunID}} as its only placeholders.
+func (e Evidence) RenderCommitMessage(branch, runID string) (string, error) {
+	if e.CommitMessage == "" {
+		return fmt.Sprintf("no-mistakes: evidence for %s (run %s)", branch, runID), nil
+	}
+	return renderEvidenceMessage(e.CommitMessage, branch, runID)
+}
+
+func renderEvidenceMessage(source, branch, runID string) (string, error) {
+	const shapeErr = "test.evidence.commit_message supports only literal text and {{.Branch}} or {{.RunID}} placeholders"
+	if strings.TrimSpace(source) == "" {
+		return "", fmt.Errorf("test.evidence.commit_message must not be empty")
+	}
+	if len(source) > maxFixMessageTemplateBytes {
+		return "", fmt.Errorf("test.evidence.commit_message must not exceed %d bytes", maxFixMessageTemplateBytes)
+	}
+	if !utf8.ValidString(source) || containsUnsafeFixMessageRune(source) {
+		return "", fmt.Errorf("test.evidence.commit_message must be valid UTF-8 without control or unsafe Unicode format characters or line separators")
+	}
+	tmpl, err := template.New("test.evidence.commit_message").Option("missingkey=error").Parse(source)
+	if err != nil {
+		return "", fmt.Errorf("parse test.evidence.commit_message template: %w", err)
+	}
+	if len(tmpl.Templates()) != 1 || tmpl.Tree == nil || tmpl.Tree.Root == nil {
+		return "", fmt.Errorf(shapeErr)
+	}
+	// Predict the rendered size before allocating it, like predictFixMessageBytes.
+	size, placeholders := 0, 0
+	for _, node := range tmpl.Tree.Root.Nodes {
+		switch node := node.(type) {
+		case *parse.TextNode:
+			size += len(node.Text)
+		case *parse.ActionNode:
+			placeholders++
+			if placeholders > maxFixMessagePlaceholders {
+				return "", fmt.Errorf("test.evidence.commit_message must not contain more than %d placeholders", maxFixMessagePlaceholders)
+			}
+			switch name, _ := templateFieldName(node.Pipe); name {
+			case "Branch":
+				size += len(branch)
+			case "RunID":
+				size += len(runID)
+			default:
+				return "", fmt.Errorf(shapeErr)
+			}
+		default:
+			return "", fmt.Errorf(shapeErr)
+		}
+		if size > maxFixMessageSubjectBytes {
+			return "", fmt.Errorf("test.evidence.commit_message must not render to more than %d bytes", maxFixMessageSubjectBytes)
+		}
+	}
+	var rendered bytes.Buffer
+	rendered.Grow(size)
+	if err := tmpl.Execute(&rendered, struct{ Branch, RunID string }{branch, runID}); err != nil {
+		return "", fmt.Errorf("render test.evidence.commit_message template: %w", err)
+	}
+	message := rendered.String()
+	if !utf8.ValidString(message) || containsUnsafeFixMessageRune(message) {
+		return "", fmt.Errorf("test.evidence.commit_message must render valid UTF-8 without control or unsafe Unicode format characters or line separators")
+	}
+	message = strings.TrimSpace(message)
+	if message == "" {
+		return "", fmt.Errorf("test.evidence.commit_message must render to a non-empty message")
 	}
 	return message, nil
 }
@@ -254,6 +354,133 @@ func (c Commit) BranchValue(branch string) (string, error) {
 		return "", fmt.Errorf("commit.branch_pattern captured an invalid branch identifier")
 	}
 	return value, nil
+}
+
+func validateTrailers(trailers []string) error {
+	if len(trailers) > maxTrailers {
+		return fmt.Errorf("commit.trailers must not contain more than %d entries", maxTrailers)
+	}
+	commit := Commit{Trailers: trailers}
+	_, err := commit.RenderTrailers(TrailerData{Agent: worstCaseTrailerValue, Model: worstCaseTrailerValue})
+	return err
+}
+
+// worstCaseTrailerValue is the longest value trailerValue can return, carrying
+// every punctuation byte it lets through, so an entry that renders with it at
+// config load cannot overflow or lose its trailer shape with a real agent or
+// model at commit time.
+var worstCaseTrailerValue = "-_.:/" + strings.Repeat("a", maxTrailerValueBytes-len("-_.:/"))
+
+// gitTrailerLine is the "Key: value" shape git interpret-trailers recognises,
+// so a rendered line is parsed as a trailer rather than as body text.
+var gitTrailerLine = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*: \S`)
+
+// literalTrailerKey is the "Key: " prefix an entry must spell out before its
+// first placeholder, so an agent-reported value can only ever land in the value.
+var literalTrailerKey = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*: `)
+
+// RenderTrailers renders commit.trailers for the agent invocation that produced
+// a commit. Agent and model are reduced to a single safe token first because
+// they come from agent output, not from configuration.
+func (c Commit) RenderTrailers(data TrailerData) ([]string, error) {
+	if len(c.Trailers) > maxTrailers {
+		return nil, fmt.Errorf("commit.trailers must not contain more than %d entries", maxTrailers)
+	}
+	data.Agent = trailerValue(data.Agent)
+	data.Model = trailerValue(data.Model)
+	rendered := make([]string, 0, len(c.Trailers))
+	for i, source := range c.Trailers {
+		line, err := renderTrailer(source, data)
+		if err != nil {
+			return nil, fmt.Errorf("commit.trailers[%d]: %w", i, err)
+		}
+		rendered = append(rendered, line)
+	}
+	return rendered, nil
+}
+
+func renderTrailer(source string, data TrailerData) (string, error) {
+	if len(source) > maxTrailerBytes {
+		return "", fmt.Errorf("must not exceed %d bytes", maxTrailerBytes)
+	}
+	if !utf8.ValidString(source) {
+		return "", fmt.Errorf("must contain valid UTF-8")
+	}
+	if containsUnsafeFixMessageRune(source) {
+		return "", fmt.Errorf("must not contain control or unsafe Unicode format characters or line separators")
+	}
+	tmpl, err := template.New("commit.trailers").Option("missingkey=error").Parse(source)
+	if err != nil {
+		return "", fmt.Errorf("parse template: %w", err)
+	}
+	if err := validateTrailerTemplate(tmpl); err != nil {
+		return "", err
+	}
+	var out bytes.Buffer
+	if err := tmpl.Execute(&out, data); err != nil {
+		return "", fmt.Errorf("render template: %w", err)
+	}
+	line := strings.TrimSpace(out.String())
+	if len(line) > maxTrailerBytes {
+		return "", fmt.Errorf("must not render to more than %d bytes", maxTrailerBytes)
+	}
+	if !gitTrailerLine.MatchString(line) {
+		return "", fmt.Errorf("must render to a git trailer of the form \"Key: value\"")
+	}
+	return line, nil
+}
+
+func validateTrailerTemplate(tmpl *template.Template) error {
+	const unsupported = "supports only literal text and {{.Agent}} or {{.Model}} placeholders"
+	if len(tmpl.Templates()) != 1 || tmpl.Tree == nil || tmpl.Tree.Root == nil {
+		return fmt.Errorf(unsupported)
+	}
+	placeholders := 0
+	for _, node := range tmpl.Tree.Root.Nodes {
+		switch node := node.(type) {
+		case *parse.TextNode:
+		case *parse.ActionNode:
+			name, ok := templateFieldName(node.Pipe)
+			if !ok || (name != "Agent" && name != "Model") {
+				return fmt.Errorf(unsupported)
+			}
+			placeholders++
+			if placeholders > maxFixMessagePlaceholders {
+				return fmt.Errorf("must not contain more than %d placeholders", maxFixMessagePlaceholders)
+			}
+		default:
+			return fmt.Errorf(unsupported)
+		}
+	}
+	if placeholders > 0 {
+		key, _ := tmpl.Tree.Root.Nodes[0].(*parse.TextNode)
+		if key == nil || !literalTrailerKey.Match(bytes.TrimLeftFunc(key.Text, unicode.IsSpace)) {
+			return fmt.Errorf("must start with a literal \"Key: \" before any placeholder; {{.Agent}} and {{.Model}} are allowed only in the value")
+		}
+	}
+	return nil
+}
+
+func trailerValue(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexFunc(s, unicode.IsSpace); i >= 0 {
+		s = s[:i]
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if b.Len() >= maxTrailerValueBytes {
+			break
+		}
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
+			r == '-', r == '_', r == '.', r == ':', r == '/':
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return unknownTrailerValue
+	}
+	return b.String()
 }
 
 func containsUnsafeFixMessageRune(message string) bool {
@@ -306,6 +533,54 @@ func validateFixMessageTemplate(tmpl *template.Template) error {
 	return nil
 }
 
+// fitFixMessageSummary bounds the agent-provided summary so the rendered
+// subject fits maxFixMessageSubjectBytes. A summary that cannot fit is cut on a
+// UTF-8 rune boundary and marked with an ellipsis when the marker fits: a
+// cosmetic length overrun must not fail the fix round and lose the fix commit
+// it already made (#1777).
+// Every other template value stays authoritative, so a template whose literal
+// text, step, and branch alone overflow the cap still fails.
+func fitFixMessageSummary(tmpl *template.Template, data fixMessageData) (string, error) {
+	occurrences := 0
+	for _, node := range tmpl.Tree.Root.Nodes {
+		if action, ok := node.(*parse.ActionNode); ok {
+			if name, ok := fixMessagePlaceholderName(action.Pipe); ok && name == "Summary" {
+				occurrences++
+			}
+		}
+	}
+	if occurrences == 0 {
+		return data.Summary, nil
+	}
+	// Prediction without the summary reports the bytes the template owns, and
+	// still rejects a template that overflows before any summary is expanded.
+	fixed, err := predictFixMessageBytes(tmpl, fixMessageData{Step: data.Step, Branch: data.Branch})
+	if err != nil {
+		return "", err
+	}
+	budget := (maxFixMessageSubjectBytes - fixed) / occurrences
+	if len(data.Summary) <= budget {
+		return data.Summary, nil
+	}
+	return truncateFixMessageSummary(data.Summary, budget), nil
+}
+
+// truncateFixMessageSummary cuts summary to at most budget bytes without
+// splitting a UTF-8 rune, and marks the cut with fixMessageEllipsis, which
+// counts toward the budget. Only a budget below three bytes drops the summary
+// entirely without a marker.
+func truncateFixMessageSummary(summary string, budget int) string {
+	limit := budget - len(fixMessageEllipsis)
+	if limit < 0 {
+		return ""
+	}
+	cut := summary[:limit]
+	for len(cut) > 0 && summary[len(cut)]&0xC0 == 0x80 {
+		cut = cut[:len(cut)-1]
+	}
+	return strings.TrimRight(cut, " ") + fixMessageEllipsis
+}
+
 func predictFixMessageBytes(tmpl *template.Template, data fixMessageData) (int, error) {
 	size := 0
 	for _, node := range tmpl.Tree.Root.Nodes {
@@ -343,6 +618,13 @@ func isFixMessagePlaceholder(pipe *parse.PipeNode) bool {
 }
 
 func fixMessagePlaceholderName(pipe *parse.PipeNode) (string, bool) {
+	name, ok := templateFieldName(pipe)
+	return name, ok && (name == "Step" || name == "Summary" || name == "Branch")
+}
+
+// templateFieldName reports the field of a bare {{.Field}} action and rejects
+// every other action shape: pipelines, functions, and assignments.
+func templateFieldName(pipe *parse.PipeNode) (string, bool) {
 	if pipe == nil || pipe.IsAssign || len(pipe.Decl) != 0 || len(pipe.Cmds) != 1 {
 		return "", false
 	}
@@ -354,8 +636,7 @@ func fixMessagePlaceholderName(pipe *parse.PipeNode) (string, bool) {
 	if !ok || len(field.Ident) != 1 {
 		return "", false
 	}
-	name := field.Ident[0]
-	return name, name == "Step" || name == "Summary" || name == "Branch"
+	return field.Ident[0], true
 }
 
 func fixMessageTemplateUses(tmpl *template.Template, name string) bool {

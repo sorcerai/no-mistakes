@@ -30,6 +30,37 @@ func New() (*Paths, error) {
 	return &Paths{root: filepath.Join(home, ".no-mistakes")}, nil
 }
 
+// ForGate returns Paths rooted at the home that owns a managed gate.
+//
+// A gate always lives at <root>/repos/<id>.git, so the owning root is a
+// property of the gate's own location. Every caller that is handed a gate path
+// - the receive hooks' CLI helpers - must resolve its root this way rather than
+// with New: git does not set NM_HOME for a hook, so New would resolve whatever
+// the pushing shell happened to export, which is usually nothing and therefore
+// the default root. A gate under any other root would then be handled by a
+// daemon that does not own it, which keeps only the repo id from the gate path
+// and re-resolves it against its own tree.
+//
+// Deriving from the gate rather than the environment also keeps this correct on
+// Windows, where the hook's path crosses into the CLI as an argument that MSYS2
+// converts to native form; an environment variable would not be converted.
+//
+// It fails rather than guessing, so a caller holding a path that is not a
+// managed gate refuses instead of silently falling back to the default root.
+func ForGate(gatePath string) (*Paths, error) {
+	clean := filepath.Clean(gatePath)
+	if !strings.HasSuffix(clean, ".git") {
+		return nil, fmt.Errorf("cannot derive the gate home that owns %q: not a managed gate path (expected <root>/repos/<id>.git)", gatePath)
+	}
+	reposDir := filepath.Dir(clean)
+	if filepath.Base(reposDir) != "repos" {
+		return nil, fmt.Errorf("cannot derive the gate home that owns %q: not under a repos directory (expected <root>/repos/<id>.git)", gatePath)
+	}
+	// filepath.Dir("/repos") is "/", so a gate directly under the filesystem
+	// root resolves to "/" rather than an empty root.
+	return &Paths{root: filepath.Dir(reposDir)}, nil
+}
+
 // WithRoot returns Paths rooted at a custom directory (for testing).
 func WithRoot(root string) *Paths {
 	return &Paths{root: root}
@@ -40,6 +71,13 @@ func (p *Paths) DB() string         { return filepath.Join(p.root, "state.sqlite
 func (p *Paths) Socket() string     { return filepath.Join(p.root, "socket") }
 func (p *Paths) PIDFile() string    { return filepath.Join(p.root, "daemon.pid") }
 func (p *Paths) ConfigFile() string { return filepath.Join(p.root, "config.yaml") }
+
+// HeldPushesFile records pushes received while a daemon waits to restart for
+// an update. The restarted daemon starts them and removes the file.
+func (p *Paths) HeldPushesFile() string { return filepath.Join(p.root, "held-pushes.jsonl") }
+
+// RunInputsDir holds private immutable input snapshots, separate from publishable evidence.
+func (p *Paths) RunInputsDir() string { return filepath.Join(p.root, "run-inputs") }
 
 // LockFile is the OS-level advisory lock used to enforce a single live daemon
 // per NM_HOME (see the singleton lock in internal/daemon). Distinct from
@@ -100,6 +138,77 @@ func (p *Paths) ValidateEvidenceRoot(configured string) error {
 // RunEvidenceDir is the evidence directory for a single run.
 func (p *Paths) RunEvidenceDir(configured, runID string) string {
 	return filepath.Join(p.EvidenceRoot(configured), runID)
+}
+
+// ResolveEvidenceRoot picks the directory new runs write evidence under.
+// evidenceDir is the global evidence_dir setting. When it is set, a usable
+// absolute directory wins over localRoot. A missing, relative, or unwritable
+// evidence_dir falls back to the app-root default (not localRoot) so a bad
+// value cannot silently land on a different custom root. An empty evidenceDir
+// keeps today's local_root behavior. This does not move directories that
+// already exist; callers pin the result onto the run.
+func (p *Paths) ResolveEvidenceRoot(evidenceDir, localRoot string) (root, warning string) {
+	defaultRoot := p.EvidenceDir()
+	configured := strings.TrimSpace(evidenceDir)
+	if configured == "" {
+		return p.EvidenceRoot(localRoot), ""
+	}
+	expanded := expandEvidenceHome(configured)
+	if !filepath.IsAbs(expanded) {
+		return defaultRoot, fmt.Sprintf("evidence_dir %q is not an absolute path; using %s", configured, defaultRoot)
+	}
+	clean := filepath.Clean(expanded)
+	if err := writableEvidenceDir(clean); err != nil {
+		return defaultRoot, fmt.Sprintf("evidence_dir %q is missing or not writable (%v); using %s", clean, err, defaultRoot)
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = resolved
+	}
+	if p.evidenceRootInsideWorktrees(clean) {
+		return defaultRoot, fmt.Sprintf("evidence_dir %q is inside managed worktrees %q; using %s", clean, p.WorktreesDir(), defaultRoot)
+	}
+	return clean, ""
+}
+
+func (p *Paths) evidenceRootInsideWorktrees(root string) bool {
+	worktrees := filepath.Clean(p.WorktreesDir())
+	rel, err := filepath.Rel(worktrees, filepath.Clean(root))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func expandEvidenceHome(path string) string {
+	path = strings.TrimSpace(path)
+	if path != "~" && !strings.HasPrefix(path, "~/") && !strings.HasPrefix(path, "~\\") {
+		return path
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return path
+	}
+	if path == "~" {
+		return home
+	}
+	return filepath.Join(home, path[2:])
+}
+
+func writableEvidenceDir(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("not a directory")
+	}
+	f, err := os.CreateTemp(path, ".nm-evidence-write-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	f.Close()
+	return os.Remove(name)
 }
 
 func (p *Paths) ReposDir() string { return filepath.Join(p.root, "repos") }

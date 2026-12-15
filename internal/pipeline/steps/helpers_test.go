@@ -138,27 +138,55 @@ func setupGitRepo(t *testing.T) (string, string, string) {
 	return dir, gitRepoTemplate.baseSHA, gitRepoTemplate.headSHA
 }
 
+// ensureHermeticOrigin gives a test repo that lacks an "origin" remote a
+// local one (itself) so incidental upstream fetches stay hermetic instead of
+// reaching the network. Without this, tests that never configure a real
+// remote fetch the placeholder github.com/test/repo URL - which used to be
+// harmless because a failed fetch degraded silently, but resolveBranchBaseSHA
+// now refuses on fetch failure (#997/#1147), so every step test needs a
+// fetchable base branch ref.
+func ensureHermeticOrigin(t *testing.T, workDir string) {
+	t.Helper()
+	if testGitExecutable == "" {
+		return
+	}
+	gitDir, err := os.Stat(filepath.Join(workDir, ".git"))
+	if err != nil || !gitDir.IsDir() {
+		return
+	}
+	if cmd := exec.Command(testGitExecutable, "-C", workDir, "remote", "get-url", "origin"); cmd.Run() != nil {
+		cmd = exec.Command(testGitExecutable, "-C", workDir, "remote", "add", "origin", workDir)
+		if output, addErr := cmd.CombinedOutput(); addErr != nil {
+			t.Fatalf("add hermetic test origin: %v: %s", addErr, output)
+		}
+	}
+}
+
+// ensureLocalBranch creates branch pointing at ref in workDir, unless it
+// already exists. Tests that configure a base branch other than "main" (e.g.
+// "develop", "epic/feature") need that ref to actually exist locally: with
+// ensureHermeticOrigin pointing "origin" at the worktree itself,
+// resolveBranchBaseSHA's base-branch fetch now fails closed on a missing ref
+// (#997/#1147) instead of silently degrading.
+func ensureLocalBranch(t *testing.T, workDir, branch, ref string) {
+	t.Helper()
+	check := exec.Command(testGitExecutable, "-C", workDir, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	if check.Run() == nil {
+		return
+	}
+	cmd := exec.Command(testGitExecutable, "-C", workDir, "branch", branch, ref)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("create local branch %s: %v: %s", branch, err, output)
+	}
+}
+
 // newTestContext creates a StepContext for testing with optional config overrides.
 func newTestContext(t *testing.T, ag agent.Agent, workDir, baseSHA, headSHA string, cmds config.Commands) *pipeline.StepContext {
 	t.Helper()
 	if testGitErr != nil {
 		t.Fatal(testGitErr)
 	}
-
-	// Most step tests do not exercise remote transport. Give repositories that
-	// lack an explicitly configured origin a local one so incidental upstream
-	// refreshes stay hermetic. Without this, CI monitor tests fetch the
-	// placeholder github.com/test/repo URL; under process-saturated macOS CI the
-	// fetch can consume their entire idle timeout before the fake provider is
-	// queried.
-	if gitDir, err := os.Stat(filepath.Join(workDir, ".git")); err == nil && gitDir.IsDir() && testGitExecutable != "" {
-		if cmd := exec.Command(testGitExecutable, "-C", workDir, "remote", "get-url", "origin"); cmd.Run() != nil {
-			cmd = exec.Command(testGitExecutable, "-C", workDir, "remote", "add", "origin", workDir)
-			if output, addErr := cmd.CombinedOutput(); addErr != nil {
-				t.Fatalf("add hermetic test origin: %v: %s", addErr, output)
-			}
-		}
-	}
+	ensureHermeticOrigin(t, workDir)
 
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	database, err := db.Open(dbPath)
@@ -233,12 +261,19 @@ func linkTestBinary(t *testing.T, binDir, name string) {
 func fakeGH(t *testing.T, prViewURL string) (env []string, logFile string) {
 	t.Helper()
 	binDir := fakeCLIBinDir(t)
-	logFile = filepath.Join(t.TempDir(), "gh.log")
+	tmp := t.TempDir()
+	logFile = filepath.Join(tmp, "gh.log")
+	bodyFile := filepath.Join(tmp, "pr-body.md")
+	if err := os.WriteFile(bodyFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	linkTestBinary(t, binDir, "gh")
 	env = fakeCLIEnv(binDir, map[string]string{
-		"FAKE_CLI_MODE":   "gh",
-		"FAKE_CLI_LOG":    logFile,
-		"FAKE_CLI_PR_URL": prViewURL,
+		"FAKE_CLI_MODE":         "gh",
+		"FAKE_CLI_LOG":          logFile,
+		"FAKE_CLI_PR_URL":       prViewURL,
+		"FAKE_CLI_PR_BODY_FILE": bodyFile,
+		"FAKE_CLI_REAL_GIT":     testGitExecutable,
 	})
 	return env, logFile
 }
@@ -249,13 +284,20 @@ func fakeGH(t *testing.T, prViewURL string) (env []string, logFile string) {
 func fakeGHWithBase(t *testing.T, prViewURL, prBase string) (env []string, logFile string) {
 	t.Helper()
 	binDir := fakeCLIBinDir(t)
-	logFile = filepath.Join(t.TempDir(), "gh.log")
+	tmp := t.TempDir()
+	logFile = filepath.Join(tmp, "gh.log")
+	bodyFile := filepath.Join(tmp, "pr-body.md")
+	if err := os.WriteFile(bodyFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	linkTestBinary(t, binDir, "gh")
 	env = fakeCLIEnv(binDir, map[string]string{
-		"FAKE_CLI_MODE":    "gh",
-		"FAKE_CLI_LOG":     logFile,
-		"FAKE_CLI_PR_URL":  prViewURL,
-		"FAKE_CLI_PR_BASE": prBase,
+		"FAKE_CLI_MODE":         "gh",
+		"FAKE_CLI_LOG":          logFile,
+		"FAKE_CLI_PR_URL":       prViewURL,
+		"FAKE_CLI_PR_BASE":      prBase,
+		"FAKE_CLI_PR_BODY_FILE": bodyFile,
+		"FAKE_CLI_REAL_GIT":     testGitExecutable,
 	})
 	return env, logFile
 }
@@ -420,6 +462,24 @@ func fakeGlab(t *testing.T, mrViewJSON string) (env []string, logFile string) {
 		"FAKE_CLI_MR_VIEW_JSON": mrViewJSON,
 	})
 	return env, logFile
+}
+
+// fakeGlabWithMRState is fakeGlab with a stateful merge request: `mr create`
+// and `mr update` record the title and description they were given, and a later
+// `mr view` reads them back, which is what the PR step verifies a published
+// body against. It returns the env, the argv log, and the state file path.
+func fakeGlabWithMRState(t *testing.T) (env []string, logFile, stateFile string) {
+	t.Helper()
+	binDir := fakeCLIBinDir(t)
+	logFile = filepath.Join(t.TempDir(), "glab.log")
+	stateFile = filepath.Join(t.TempDir(), "mr-state.json")
+	linkTestBinary(t, binDir, "glab")
+	env = fakeCLIEnv(binDir, map[string]string{
+		"FAKE_CLI_MODE":          "glab",
+		"FAKE_CLI_LOG":           logFile,
+		"FAKE_CLI_MR_STATE_FILE": stateFile,
+	})
+	return env, logFile, stateFile
 }
 
 // newTestContextWithDBRecords is like newTestContext but also inserts
@@ -610,7 +670,8 @@ func fakeCIGHNoChecks(t *testing.T) []string {
 
 // fakeCIGlab creates a fake glab binary that serves the CI monitoring endpoints.
 // state is the MR state ("opened", "merged", "closed"); checksJSON is a JSON
-// array of jobs for `glab ci status` / `glab ci get`.
+// array of pipeline jobs the checks read reports (`glab ci get` or the
+// paginated REST jobs route, depending on whether the project path is known).
 func fakeCIGlab(t *testing.T, state, checksJSON string) []string {
 	t.Helper()
 	binDir := fakeCLIBinDir(t)

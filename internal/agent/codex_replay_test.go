@@ -77,7 +77,7 @@ func TestCodexStreamReadFailureRefusesReplay(t *testing.T) {
 	var usage TokenUsage
 	var lastMessage, codexErr, threadID string
 	err := parseCodexEvents(context.Background(), iotest.ErrReader(cause), nil,
-		&usage, &lastMessage, &codexErr, &threadID, newCodexMetricsAccumulator())
+		&usage, &lastMessage, new(bool), &codexErr, &threadID, newCodexMetricsAccumulator())
 	if !errors.Is(err, cause) || !IsReplayUnsafeError(err) {
 		t.Fatalf("indeterminate event stream must preserve its cause and refuse replay: %v", err)
 	}

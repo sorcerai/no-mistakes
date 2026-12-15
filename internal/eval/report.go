@@ -1,8 +1,12 @@
 package eval
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -17,19 +21,85 @@ type Interval struct {
 
 // CandidateReport is one locally observed candidate slice.
 type CandidateReport struct {
-	Cohort        string
-	Summary       EvaluationSummary
-	RepeatCount   int
-	Confidence    *Interval
-	AverageTokens *float64
-	AverageWallMS float64
-	OnFrontier    bool
+	Cohort           string
+	Summary          EvaluationSummary
+	RepeatCount      int
+	Confidence       *Interval
+	Provenance       LabelProvenance
+	AdjudicatedCases int
+	// AverageTokens is the honest per-replay total: fresh-input + output plus
+	// cache-read and cache-write where the adapter reported them. Cache reads
+	// dominate review cost by orders of magnitude, so ranking the
+	// recall-vs-cost frontier on fresh input alone would crown whichever
+	// provider cached hardest as cheapest.
+	AverageTokens           *float64
+	AverageCacheReadTokens  *float64
+	AverageCacheWriteTokens *float64
+	AverageWallMS           float64
+	OnFrontier              bool
+}
+
+func effectiveEvaluations(store *Store) ([]Evaluation, map[string]Case, error) {
+	evaluations, err := store.evaluations()
+	if err != nil {
+		return nil, nil, err
+	}
+	byID := make(map[string]Case)
+	seenCases := map[string]bool{}
+	for _, row := range evaluations {
+		if seenCases[row.CaseID] {
+			continue
+		}
+		seenCases[row.CaseID] = true
+		var dir string
+		err := store.db.QueryRow(`SELECT path FROM cases WHERE id = ?`, row.CaseID).Scan(&dir)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		var labels Labels
+		if err := readJSON(filepath.Join(dir, "labels.json"), &labels); err != nil {
+			// Historical reports never required case files. Keep their stored
+			// scores readable, and explicitly mark unavailable provenance.
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, nil, fmt.Errorf("read labels for case %s: %w", row.CaseID, err)
+		}
+		if err := validateLabels(labels); err != nil {
+			return nil, nil, err
+		}
+		byID[row.CaseID] = Case{Labels: labels}
+	}
+	for i := range evaluations {
+		evaluation := &evaluations[i]
+		// Historical results retain their captured scoring by default. An
+		// explicit adjudication opts this case into scoring its saved outputs
+		// against current gold, without rewriting measurements or rerunning agents.
+		if c, ok := byID[evaluation.CaseID]; ok && c.Labels.HasAdjudication() {
+			evaluation.HasFindingGold = c.Labels.HasGold()
+			evaluation.GoldCount = c.Labels.TrueIssueCount()
+			evaluation.FalsePositiveGold = c.Labels.FalsePositiveCount()
+			if evaluation.Status == "completed" {
+				score := ScoreCandidate(c.Labels, evaluation.FindingsJSON)
+				evaluation.TruePositive = score.TruePositive
+				evaluation.TruePositiveExact = score.TruePositiveExact
+				evaluation.TruePositiveFuzzy = score.TruePositiveFuzzy
+				evaluation.FalseNegative = score.FalseNegative
+				evaluation.FalsePositive = score.FalsePositive
+				evaluation.Pending = score.Pending
+			}
+		}
+	}
+	return evaluations, byID, nil
 }
 
 // Report loads every local evaluation result grouped by candidate. It never
 // contacts a forge, agent provider, telemetry endpoint, or remote case store.
 func Report(store *Store) ([]CandidateReport, error) {
-	evaluations, err := store.evaluations()
+	evaluations, byID, err := effectiveEvaluations(store)
 	if err != nil {
 		return nil, err
 	}
@@ -54,8 +124,25 @@ func Report(store *Store) ([]CandidateReport, error) {
 			Confidence:    confidenceInterval(candidate, rows),
 			AverageWallMS: averageWallMS(rows),
 		}
-		if cost, ok := averageTokens(rows); ok {
-			report.AverageTokens = &cost
+		seen := map[string]bool{}
+		for _, row := range rows {
+			if seen[row.CaseID] {
+				continue
+			}
+			seen[row.CaseID] = true
+			if c, ok := byID[row.CaseID]; ok {
+				report.Provenance.Add(c.Labels)
+				if c.Labels.HasAdjudication() {
+					report.AdjudicatedCases++
+				}
+			} else {
+				report.Provenance.UnavailableCases++
+			}
+		}
+		if total, cacheRead, cacheWrite, ok := averageTokens(rows); ok {
+			report.AverageTokens = &total
+			report.AverageCacheReadTokens = &cacheRead
+			report.AverageCacheWriteTokens = &cacheWrite
 		}
 		reports = append(reports, report)
 	}
@@ -73,7 +160,7 @@ func (s *Store) evaluations() ([]Evaluation, error) {
 	if s == nil || s.db == nil {
 		return nil, fmt.Errorf("eval registry is closed")
 	}
-	rows, err := s.db.Query(`SELECT path FROM evaluations ORDER BY completed_at, id`)
+	rows, err := s.db.Query(`SELECT path, input_tokens, fresh_input_tokens, cache_read_tokens, cache_write_tokens FROM evaluations ORDER BY completed_at, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list eval results: %w", err)
 	}
@@ -81,13 +168,21 @@ func (s *Store) evaluations() ([]Evaluation, error) {
 	var result []Evaluation
 	for rows.Next() {
 		var path string
-		if err := rows.Scan(&path); err != nil {
+		var input, fresh int64
+		var cacheRead, cacheWrite sql.NullInt64
+		if err := rows.Scan(&path, &input, &fresh, &cacheRead, &cacheWrite); err != nil {
 			return nil, fmt.Errorf("scan eval result: %w", err)
 		}
 		var evaluation Evaluation
 		if err := readJSON(path, &evaluation); err != nil {
 			return nil, fmt.Errorf("read eval result: %w", err)
 		}
+		evaluation.InputTokens = input
+		evaluation.FreshInputTokens = fresh
+		evaluation.CacheReadTokens = cacheRead.Int64
+		evaluation.CacheWriteTokens = cacheWrite.Int64
+		// A skipped historical backfill cannot certify the token total.
+		evaluation.TokensReported = evaluation.TokensReported && cacheRead.Valid && cacheWrite.Valid
 		result = append(result, evaluation)
 	}
 	if err := rows.Err(); err != nil {
@@ -115,18 +210,21 @@ func averageWallMS(rows []Evaluation) float64 {
 	return float64(total) / float64(len(rows))
 }
 
-func averageTokens(rows []Evaluation) (float64, bool) {
+func averageTokens(rows []Evaluation) (total, cacheRead, cacheWrite float64, ok bool) {
 	if len(rows) == 0 {
-		return 0, false
+		return 0, 0, 0, false
 	}
-	var total int64
+	var freshAndOutput, reads, writes int64
 	for _, row := range rows {
 		if !row.TokensReported {
-			return 0, false
+			return 0, 0, 0, false
 		}
-		total += row.FreshInputTokens + row.OutputTokens
+		freshAndOutput += row.FreshInputTokens + row.OutputTokens
+		reads += row.CacheReadTokens
+		writes += row.CacheWriteTokens
 	}
-	return float64(total) / float64(len(rows)), true
+	n := float64(len(rows))
+	return float64(freshAndOutput+reads+writes) / n, float64(reads) / n, float64(writes) / n, true
 }
 
 func confidenceInterval(_ string, rows []Evaluation) *Interval {
@@ -212,6 +310,7 @@ type SetSummary struct {
 	Warning        string
 	Composition    []CompositionRow
 	SelfScore      EvaluationSummary
+	Provenance     LabelProvenance
 }
 
 // CompositionRow is one stratum bucket of a case set: the same axes the
@@ -242,7 +341,7 @@ func InspectSets(store *Store) ([]SetSummary, error) {
 			labeledCount++
 		}
 	}
-	queuedByCase, err := store.pendingFindingCounts()
+	queuedByCase, err := store.pendingFindingCounts(all)
 	if err != nil {
 		return nil, err
 	}
@@ -273,9 +372,10 @@ func InspectSets(store *Store) ([]SetSummary, error) {
 		}
 		composition := map[compositionKey]int{}
 		for _, c := range cases {
+			summary.Provenance.Add(c.Labels)
 			if c.Labels.HasGold() {
 				summary.GoldCases++
-				for _, finding := range c.Labels.Findings {
+				for _, finding := range c.Labels.ActiveFindings() {
 					switch finding.Kind {
 					case GoldTruePositive:
 						summary.TruePositive++
@@ -393,6 +493,10 @@ func RenderReport(reports []CandidateReport) string {
 		s := report.Summary
 		fmt.Fprintf(&b, "\n%s (cohort %s)\n", s.Candidate, report.Cohort)
 		fmt.Fprintf(&b, "  replays: %d across %d repeat(s); labeled: %d; failures: %d\n", s.Total, report.RepeatCount, s.Labeled, s.Failures)
+		fmt.Fprintf(&b, "  current gold provenance (distinct cases): %s\n", report.Provenance)
+		if report.AdjudicatedCases > 0 {
+			fmt.Fprintf(&b, "  scoring saved outputs against current labels for %d explicitly adjudicated case(s); other scores as recorded\n", report.AdjudicatedCases)
+		}
 		if s.Labeled == 0 {
 			b.WriteString("  finding scores: unlabeled / pending (no finding-level gold yet)\n")
 		} else {
@@ -408,7 +512,7 @@ func RenderReport(reports []CandidateReport) string {
 					fmt.Fprintf(&b, "  case-level recall range: %.1f%%-%.1f%% over %d case(s)\n", 100*report.Confidence.Lower, 100*report.Confidence.Upper, report.Confidence.Cases)
 				}
 			}
-			fmt.Fprintf(&b, "  precision bounds: %.1f%%-%.1f%% (adjudicated %.1f%%; pending treated as FP for the lower bound)\n",
+			fmt.Fprintf(&b, "  precision bounds: %.1f%%-%.1f%% (gold-scored %.1f%%; pending treated as FP for the lower bound)\n",
 				100*s.PrecisionLower(), 100*s.Precision(), 100*s.Precision())
 			if s.HasFalsePositiveGold() {
 				fmt.Fprintf(&b, "  F1: %.1f%% (headline; false-positive gold is present)\n", 100*s.F1())
@@ -422,7 +526,26 @@ func RenderReport(reports []CandidateReport) string {
 		if report.AverageTokens == nil {
 			b.WriteString("  token cost: unknown (token usage was not reported for every replay)\n")
 		} else {
-			fmt.Fprintf(&b, "  token cost: %.0f fresh-input + output tokens per reported replay\n", *report.AverageTokens)
+			cacheRead, cacheWrite := 0.0, 0.0
+			if report.AverageCacheReadTokens != nil {
+				cacheRead = *report.AverageCacheReadTokens
+			}
+			if report.AverageCacheWriteTokens != nil {
+				cacheWrite = *report.AverageCacheWriteTokens
+			}
+			line := fmt.Sprintf("  token cost: %.0f fresh-input + output", *report.AverageTokens-cacheRead-cacheWrite)
+			if cacheRead > 0 {
+				line += fmt.Sprintf(" + %.0f cache-read", cacheRead)
+			}
+			if cacheWrite > 0 {
+				line += fmt.Sprintf(" + %.0f cache-write", cacheWrite)
+			}
+			if cacheRead > 0 || cacheWrite > 0 {
+				line += fmt.Sprintf(" = %.0f tokens per reported replay\n", *report.AverageTokens)
+			} else {
+				line += " tokens per reported replay\n"
+			}
+			b.WriteString(line)
 		}
 		fmt.Fprintf(&b, "  wall time: %.1fs average\n", report.AverageWallMS/1000)
 		if report.AverageTokens != nil {

@@ -69,7 +69,14 @@ func findingKey(item types.Finding) types.Finding {
 	item.Action = ""
 	item.Source = ""
 	item.UserInstructions = ""
+	item.DriverInstructions = ""
 	return item
+}
+
+// SameFinding reports whether a and b describe the same finding, ignoring the
+// ID, action, source, and operator instructions a later round may restate.
+func SameFinding(a, b types.Finding) bool {
+	return findingKey(a) == findingKey(b)
 }
 
 func findingFingerprint(item types.Finding) types.Finding {
@@ -112,11 +119,11 @@ func normalizeFindingsJSON(raw string, prefix string) string {
 
 func excludeFindingsJSON(raw string, ids []string) string {
 	if raw == "" || len(ids) == 0 {
-		return ""
+		return raw
 	}
 	findings, err := types.ParseFindingsJSON(raw)
 	if err != nil {
-		return ""
+		return raw
 	}
 	excluded := types.ExcludeFindings(findings, ids)
 	if len(excluded.Items) == 0 {
@@ -124,7 +131,7 @@ func excludeFindingsJSON(raw string, ids []string) string {
 	}
 	excludedRaw, err := types.MarshalFindingsJSON(excluded)
 	if err != nil {
-		return ""
+		return raw
 	}
 	return excludedRaw
 }
@@ -148,11 +155,42 @@ func mergeFindingsJSON(existingRaw, additionalRaw string) string {
 	existingCounts := countFindingFingerprints(existing.Items)
 	additionalCounts := countFindingFingerprints(additional.Items)
 	merged := types.FindingsMetadata(existing)
+	if additional.RiskLevel != "" {
+		merged.RiskLevel = additional.RiskLevel
+		merged.RiskRationale = additional.RiskRationale
+		merged.RiskScope = additional.RiskScope
+	}
 	for _, item := range existing.Items {
 		merged.Items = append(merged.Items, item)
 		seen[findingKey(item)] = true
 	}
+additions:
 	for _, item := range additional.Items {
+		if item.Source == types.FindingSourceUser {
+			// A gate selection names the user's ID. Content deduplication must
+			// not discard that record (including its action and instructions).
+			for i, previous := range merged.Items {
+				matches := findingKey(previous) == findingKey(item) ||
+					(additionalCounts[findingFingerprint(item)] == 1 && existingCounts[findingFingerprint(item)] == 1 &&
+						findingFingerprint(previous) == findingFingerprint(item))
+				if !matches {
+					continue
+				}
+				if previous.Source == types.FindingSourceUser && previous.ID == item.ID {
+					continue additions
+				}
+				if previous.Source != types.FindingSourceUser && previous.Action == types.ActionNoOp {
+					merged.Items[i] = item
+					seen[findingKey(item)] = true
+					continue additions
+				}
+			}
+			// Keep independently selected user records and blocking findings
+			// alongside each other rather than losing either identity.
+			merged.Items = append(merged.Items, item)
+			seen[findingKey(item)] = true
+			continue
+		}
 		if hasFindingMatch(item, seen, additionalCounts, existingCounts) {
 			continue
 		}
@@ -171,41 +209,6 @@ func mergeFindingsJSON(existingRaw, additionalRaw string) string {
 		return existingRaw
 	}
 	return mergedRaw
-}
-
-func removeMatchingFindingsJSON(existingRaw, removeRaw string) string {
-	if existingRaw == "" || removeRaw == "" {
-		return existingRaw
-	}
-	existing, err := types.ParseFindingsJSON(existingRaw)
-	if err != nil {
-		return existingRaw
-	}
-	remove, err := types.ParseFindingsJSON(removeRaw)
-	if err != nil {
-		return existingRaw
-	}
-	toRemove := make(map[types.Finding]bool, len(remove.Items))
-	existingCounts := countFindingFingerprints(existing.Items)
-	removeCounts := countFindingFingerprints(remove.Items)
-	for _, item := range remove.Items {
-		toRemove[findingKey(item)] = true
-	}
-	filtered := types.FindingsMetadata(existing)
-	for _, item := range existing.Items {
-		if hasFindingMatch(item, toRemove, existingCounts, removeCounts) {
-			continue
-		}
-		filtered.Items = append(filtered.Items, item)
-	}
-	if len(filtered.Items) == 0 {
-		return ""
-	}
-	filteredRaw, err := types.MarshalFindingsJSON(filtered)
-	if err != nil {
-		return existingRaw
-	}
-	return filteredRaw
 }
 
 func retainMatchingFindingsJSON(existingRaw, keepRaw string) string {
@@ -260,6 +263,32 @@ func autoFixableFindingsJSON(raw string) string {
 		return raw
 	}
 	return fixableRaw
+}
+
+// gateAutoFixEligible keeps command-gate automation action-driven. An ask-user
+// finding parks the whole gate, and another repair requires fewer findings than
+// the round it answered, including the findings deferred from that repair.
+func gateAutoFixEligible(current, previous, deferred string, fixing bool) bool {
+	findings, err := types.ParseFindingsJSON(current)
+	if err != nil || types.HasAskUserFindings(findings) || len(types.AutoFixableFindings(findings).Items) == 0 {
+		return false
+	}
+	if !fixing {
+		return true
+	}
+	prior, err := types.ParseFindingsJSON(previous)
+	if err != nil {
+		return false
+	}
+	priorCount := len(prior.Items)
+	if deferred != "" {
+		unselected, err := types.ParseFindingsJSON(deferred)
+		if err != nil {
+			return false
+		}
+		priorCount += len(unselected.Items)
+	}
+	return len(findings.Items) < priorCount
 }
 
 func hasAskUserFindingsJSON(raw string) bool {
@@ -461,18 +490,34 @@ func remapFindingIDsJSON(mergedRaw, selectedRaw string) string {
 	mergedCounts := countFindingFingerprints(merged.Items)
 	selectedCounts := countFindingFingerprints(selected.Items)
 	used := make(map[int]bool, len(selected.Items))
+	matched := make([]bool, len(selected.Items))
+	// Reserve every selected item's exact identity before content matching.
+	// Otherwise an earlier blocking item can consume the ID of a later user
+	// addition that has the same content, swapping their identities on recovery.
 	for i := range selected.Items {
-		matched := false
+		for j := range merged.Items {
+			if !used[j] && selected.Items[i].ID != "" && selected.Items[i].ID == merged.Items[j].ID && SameFinding(selected.Items[i], merged.Items[j]) {
+				used[j] = true
+				matched[i] = true
+				break
+			}
+		}
+	}
+	for i := range selected.Items {
+		if matched[i] {
+			continue
+		}
+		contentMatched := false
 		for j := range merged.Items {
 			if used[j] || findingKey(selected.Items[i]) != findingKey(merged.Items[j]) {
 				continue
 			}
 			selected.Items[i].ID = merged.Items[j].ID
 			used[j] = true
-			matched = true
+			contentMatched = true
 			break
 		}
-		if matched {
+		if contentMatched {
 			continue
 		}
 		fingerprint := findingFingerprint(selected.Items[i])
@@ -511,26 +556,35 @@ func normalizeCoveredPath(value string) string {
 
 // resolveVerifiedFindingsJSON returns outstandingRaw minus every finding whose
 // ID is in pendingIDs and for which this round is a POSITIVE verification
-// record: the round listed the finding's file in its ReviewedPaths coverage,
-// that path is in the trusted reviewable set, and the round's own output
-// (thisRoundRaw) neither re-reports the defect nor
-// reports anything else at all in that same file.
+// record: for a file-anchored finding, the round listed the finding's file in
+// its ReviewedPaths coverage, that path is in the trusted reviewable set, and
+// the round's own output (thisRoundRaw) neither re-reports the defect nor
+// reports anything else at all in that same file. The file-less exception
+// below requires coverage of the entire trusted reviewable set.
 //
 // This is the only way a selected-and-fixed finding leaves the outstanding set
 // besides an explicit operator action (approve/skip/abort). A file the round
-// did not list, a missing coverage record, a finding with no file, a round
-// that re-reports the defect, or a round that reports ANY OTHER finding in the
-// same file all leave the item in place. Any file-less finding in the current
-// round also blocks verification of every selected file-anchored item in that
-// round: silence, or a round that did not look, is never resolution, and
-// neither is an ambiguous report that might be the same defect shifted to
-// another line or reworded. Without this last check, a fix that moves a defect
-// within the same file and a rereview that describes it differently would both
-// fail the exact-match and content-match checks, so the defect would silently
-// clear as "not reported" even though it is still present, just relocated or
-// restated. That is the P1 this closes - the predecessor dropped a selected
-// finding the moment its fix was requested, so a no-op fix could let the run
-// complete with the defect unresolved.
+// did not list, a missing coverage record, a round that re-reports the defect,
+// or a round that reports ANY OTHER finding in the same file all leave the
+// item in place. Any file-less finding in the current round also blocks
+// verification of every selected item in that round: silence, or
+// a round that did not look, is never resolution, and neither is an ambiguous
+// report that might be the same defect shifted to another line or reworded.
+// Without this last check, a fix that moves a defect within the same file and
+// a rereview that describes it differently would both fail the exact-match and
+// content-match checks, so the defect would silently clear as "not reported"
+// even though it is still present, just relocated or restated. That is the P1
+// this closes - the predecessor dropped a selected finding the moment its fix
+// was requested, so a no-op fix could let the run complete with the defect
+// unresolved.
+//
+// One compat carve-out: a SELECTED finding with no file anchor can never match
+// a coverage record, so it clears on a positive verification round that no
+// longer reports it - the round's coverage record must list every reviewable
+// path, and the round must report no unanchored finding. Runs parked before
+// the recorded-decision review machinery was removed can carry such items (a
+// synthesized decision finding whose source finding had no file), and without
+// this rule a fix selection could never clear them.
 func resolveVerifiedFindingsJSON(outstandingRaw string, pendingIDs []string, reviewedPaths, reviewablePaths []string, thisRoundRaw string) string {
 	if outstandingRaw == "" || len(pendingIDs) == 0 || len(reviewedPaths) == 0 {
 		return outstandingRaw
@@ -568,6 +622,7 @@ func resolveVerifiedFindingsJSON(outstandingRaw string, pendingIDs []string, rev
 	if len(covered) == 0 {
 		return outstandingRaw
 	}
+	fullyCovered := len(covered) == len(reviewable)
 	thisRound, _ := types.ParseFindingsJSON(thisRoundRaw)
 	reported := make(map[types.Finding]bool, len(thisRound.Items))
 	reportedFiles := make(map[string]bool, len(thisRound.Items))
@@ -585,7 +640,7 @@ func resolveVerifiedFindingsJSON(outstandingRaw string, pendingIDs []string, rev
 	result := types.FindingsMetadata(outstanding)
 	for _, item := range outstanding.Items {
 		file := normalizeCoveredPath(item.File)
-		if pending[item.ID] && !hasUnanchoredFinding && covered[file] && !hasFindingMatch(item, reported, outstandingCounts, thisRoundCounts) && !reportedFiles[file] {
+		if pending[item.ID] && !hasUnanchoredFinding && (covered[file] || file == "" && fullyCovered) && !hasFindingMatch(item, reported, outstandingCounts, thisRoundCounts) && !reportedFiles[file] {
 			continue
 		}
 		result.Items = append(result.Items, item)
@@ -628,6 +683,7 @@ func mergeOutstandingFindingsJSON(existingRaw, additionalRaw string, reviewedPat
 			return existingRaw
 		}
 		findings.ReviewedPaths = append([]string(nil), reviewedPaths...)
+		findings.WithdrawnFindings = nil
 		encoded, err := types.MarshalFindingsJSON(findings)
 		if err != nil {
 			return existingRaw
@@ -635,6 +691,12 @@ func mergeOutstandingFindingsJSON(existingRaw, additionalRaw string, reviewedPat
 		return encoded
 	}
 	mergedRaw := mergeFindingsJSON(existingRaw, additionalRaw)
+	current, currentErr := types.ParseFindingsJSON(additionalRaw)
+	if mergedRaw == "" && currentErr == nil {
+		// Empty finding sets still carry the current round's positive coverage
+		// and provenance or an explicit refusal. Preserve the current envelope.
+		mergedRaw = additionalRaw
+	}
 	if mergedRaw == "" {
 		return ""
 	}
@@ -643,6 +705,10 @@ func mergeOutstandingFindingsJSON(existingRaw, additionalRaw string, reviewedPat
 		return mergedRaw
 	}
 	merged.ReviewedPaths = append([]string(nil), reviewedPaths...)
+	if currentErr == nil {
+		merged.ReviewCoverageScope = current.ReviewCoverageScope
+	}
+	merged.WithdrawnFindings = nil
 	seen := make(map[string]bool, len(merged.Items))
 	for i := range merged.Items {
 		id := merged.Items[i].ID
@@ -698,11 +764,18 @@ func combineSelectedFindingIDs(selected []string, mergedFindings string) []strin
 	return result
 }
 
-// mergeUserOverridesJSON takes a findings JSON payload and applies
-// per-finding user instructions and user-authored findings. When no
-// overrides are present the input is returned unchanged.
-func mergeUserOverridesJSON(raw string, instructions map[string]string, added []types.Finding) string {
-	if len(instructions) == 0 && len(added) == 0 {
+func resolveAddedFindingIDs(added []types.Finding, reserved ...string) []types.Finding {
+	gate := types.Findings{}
+	for _, raw := range reserved {
+		findings, _ := types.ParseFindingsJSON(raw)
+		gate.Items = append(gate.Items, findings.Items...)
+	}
+	merged := types.MergeUserOverrides(gate, nil, added)
+	return merged.Items[len(gate.Items):]
+}
+
+func mergeUserOverridesJSON(raw string, instructions, driverInstructions map[string]string, added []types.Finding) string {
+	if len(instructions) == 0 && len(driverInstructions) == 0 && len(added) == 0 {
 		return raw
 	}
 	base, err := types.ParseFindingsJSON(raw)
@@ -710,6 +783,11 @@ func mergeUserOverridesJSON(raw string, instructions map[string]string, added []
 		base = types.Findings{}
 	}
 	merged := types.MergeUserOverrides(base, instructions, added)
+	for i := range merged.Items[:len(base.Items)] {
+		if note, ok := driverInstructions[merged.Items[i].ID]; ok {
+			merged.Items[i].DriverInstructions = note
+		}
+	}
 	encoded, err := types.MarshalFindingsJSON(merged)
 	if err != nil {
 		return raw
@@ -735,4 +813,140 @@ func filterFindingsJSON(raw string, ids []string) string {
 		return raw
 	}
 	return filteredRaw
+}
+
+// dropReviewQuestionFindingsJSON removes the reviewer's own open-question
+// findings from an outstanding set.
+//
+// It is the one narrow exception to the append-only rule the rest of this file
+// enforces, and it exists because a review question is resolved by its ANSWER,
+// never by a coverage record: the conversation is its authority, which is why
+// every automatic resolver already stands aside at such a gate
+// (HasUnansweredReviewQuestion). Carrying one forward makes it immortal - the
+// finalize turn after an answer returns clean, the merge re-injects the old
+// question, the gate re-parks, and the gate resumer answers it again, for ever.
+//
+// Nothing is lost by dropping them: openReviewQuestionFindings re-emits every
+// question that is still open from the live conversation on EVERY review turn,
+// so an unanswered question comes straight back, while an answered one stays
+// gone. Keyed on the category rather than the "question-" ID prefix, like every
+// other consumer of these findings, and every other finding keeps upstream's
+// append-only guarantee untouched.
+//
+// The unreadable-question-history marker goes with them, keyed by its ID
+// because it deliberately carries no category, but for a DIFFERENT reason: it
+// has no File, so leaving it in the verification input sets hasUnanchoredFinding
+// in resolveVerifiedFindingsJSON and refuses to clear ANY selected finding while
+// the history is incomplete - which questions.ndjson being append-only makes
+// permanent. A genuinely fixed finding would then stay outstanding and the gate
+// re-park on it for ever. It is re-emitted from the live conversation on every
+// review turn exactly as the questions are, so dropping it loses nothing either.
+func dropReviewQuestionFindingsJSON(raw string) string {
+	if raw == "" {
+		return raw
+	}
+	findings, err := types.ParseFindingsJSON(raw)
+	if err != nil {
+		return raw
+	}
+	kept := make([]types.Finding, 0, len(findings.Items))
+	for _, item := range findings.Items {
+		if item.Category == types.FindingCategoryReviewQuestion || item.ID == ReviewQuestionsUnreadableFindingID {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	if len(kept) == len(findings.Items) {
+		return raw
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	findings.Items = kept
+	encoded, err := types.MarshalFindingsJSON(findings)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+// dropWithdrawnFindingsJSON removes the findings an answer round explicitly
+// retracted, by the ids it named.
+//
+// This is how a carried finding leaves the outstanding set on an ANSWER round,
+// and it replaces clearing-by-coverage there. The coverage rule stays exactly
+// as it is for fix rounds: a fix CHANGES the code, so a rereview that names the
+// file and stops reporting the defect is evidence the change worked. An answer
+// changes nothing but what the reviewer knows, so the same silence proves
+// nothing - it used to clear any carried finding whose file the finalize turn
+// happened to cover, including one the answer had no bearing on. Requiring the
+// turn to name what it retracts makes the retraction its own claim.
+// An operator-authored finding is never retractable, whatever the turn names.
+// It is not a claim the reviewer made, it is an instruction the operator gave,
+// so the reviewer has no standing to withdraw it - the same principle that
+// makes every automatic resolver stand aside at a review question. Such a
+// finding still leaves the outstanding set only on positive coverage or on the
+// operator's own approve, skip or abort.
+//
+// It returns the retractions it actually applied, so the caller can record the
+// reason each finding left by.
+func dropWithdrawnFindingsJSON(raw string, withdrawn []types.WithdrawnFinding) (string, []types.WithdrawnFinding) {
+	if raw == "" || len(withdrawn) == 0 {
+		return raw, nil
+	}
+	reasons := make(map[string]string, len(withdrawn))
+	for _, w := range withdrawn {
+		if w.ID != "" {
+			reasons[w.ID] = w.Reason
+		}
+	}
+	if len(reasons) == 0 {
+		return raw, nil
+	}
+	findings, err := types.ParseFindingsJSON(raw)
+	if err != nil {
+		return raw, nil
+	}
+	var applied []types.WithdrawnFinding
+	kept := make([]types.Finding, 0, len(findings.Items))
+	for _, item := range findings.Items {
+		if reason, named := reasons[item.ID]; named && item.Source != types.FindingSourceUser {
+			applied = append(applied, types.WithdrawnFinding{ID: item.ID, Reason: reason})
+			continue
+		}
+		kept = append(kept, item)
+	}
+	if len(applied) == 0 {
+		return raw, nil
+	}
+	if len(kept) == 0 {
+		return "", applied
+	}
+	findings.Items = kept
+	encoded, err := types.MarshalFindingsJSON(findings)
+	if err != nil {
+		return raw, nil
+	}
+	return encoded, applied
+}
+
+// recordWithdrawnFindingsJSON stamps the retractions a round applied onto the
+// payload that round persists, so the round history says why a finding left
+// rather than only that it is gone. The carry-forward set is deliberately left
+// unstamped: these belong to the round that made them, not to every round
+// after it.
+func recordWithdrawnFindingsJSON(raw string, withdrawn []types.WithdrawnFinding) string {
+	if raw == "" || len(withdrawn) == 0 {
+		return raw
+	}
+	findings, err := types.ParseFindingsJSON(raw)
+	if err != nil {
+		return raw
+	}
+	findings.WithdrawnFindings = withdrawn
+	encoded, err := types.MarshalFindingsJSON(findings)
+	if err != nil {
+		return raw
+	}
+	return encoded
 }

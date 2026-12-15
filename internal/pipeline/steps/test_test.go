@@ -20,6 +20,7 @@ import (
 )
 
 func TestTestStep_HangingEvidenceAgentParksForADecision(t *testing.T) {
+	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
 	ag := &mockAgent{
 		name: "hanging-evidence-agent",
@@ -60,6 +61,42 @@ func TestTestStep_HangingEvidenceAgentParksForADecision(t *testing.T) {
 	}
 	if findings.Verdict == types.TestVerdictGo {
 		t.Fatal("late structured output after the deadline must not complete Test as a pass")
+	}
+}
+
+func TestTestStep_StreamingEvidenceAfterStallBudgetCompletes(t *testing.T) {
+	t.Parallel()
+	dir, baseSHA, headSHA := setupGitRepo(t)
+	const stall = 80 * time.Millisecond
+	done := time.NewTimer(stall + stall/2)
+	defer done.Stop()
+	ag := &mockAgent{
+		name: "slow-evidence-agent",
+		runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
+			tick := time.NewTicker(5 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-done.C:
+					return &agent.Result{Output: json.RawMessage(`{"findings":[],"summary":"","tested":["ok"],"testing_summary":"ok","artifacts":[],"scenarios":[{"name":"user runs the command","result":"pass","live":true,"evidence":"ok","reason":""}],"verdict":"go"}`)}, nil
+				case <-tick.C:
+					opts.OnChunk("testing\n")
+				}
+			}
+		},
+	}
+	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
+	sctx.Config.TestAgentTimeout = stall
+	sctx.Config.TestAgentWorkingTimeout = 4 * stall
+
+	outcome, err := (&TestStep{}).Execute(sctx)
+	if err != nil {
+		t.Fatalf("working Test agent cut at the stall budget: %v", err)
+	}
+	if outcome == nil || outcome.NeedsApproval {
+		t.Fatalf("outcome = %#v, want a completed Test pass", outcome)
 	}
 }
 
@@ -435,7 +472,7 @@ func TestTestStep_RepeatedCutKeepsRefusingUnvalidatedWork(t *testing.T) {
 	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
 	sctx.Fixing = true
 	sctx.PreviousFindings = noGoTestGateJSON(headSHA)
-	sctx.Config.TestAgentTimeout = 20 * time.Millisecond
+	sctx.Config.TestAgentTimeout = 250 * time.Millisecond
 
 	first, err := (&TestStep{}).Execute(sctx)
 	if err != nil {
@@ -810,6 +847,35 @@ func TestTestStep_RepairPromptLeavesOutTheBudgetCutFindings(t *testing.T) {
 	}
 }
 
+func TestTestStep_RepairAndEvidencePromptsForbidDumpingTheEnvironment(t *testing.T) {
+	t.Parallel()
+	dir, baseSHA, headSHA := setupGitRepo(t)
+	var prompts []string
+	ag := &mockAgent{name: "test", runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
+		prompts = append(prompts, opts.Prompt)
+		if len(prompts) == 1 {
+			return &agent.Result{Output: json.RawMessage(`{"summary":"fix checkout"}`)}, nil
+		}
+		return &agent.Result{Output: json.RawMessage(passingScenarioFindingsJSON)}, nil
+	}}
+	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
+	sctx.Fixing = true
+	sctx.PreviousFindings = `{"findings":[{"id":"test-1","severity":"error","category":"test-command","description":"configured test command failed with exit code 1"}]}`
+
+	if _, err := (&TestStep{}).Execute(sctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(prompts) != 2 || !strings.Contains(prompts[0], "Fix the failing tests") || !strings.Contains(prompts[1], "Derive the scenarios") {
+		t.Fatalf("prompts = %q, want a repair turn then an evidence turn", prompts)
+	}
+	const rule = "Inspect specific environment variables by name if you need them; do not print the whole environment"
+	for i, name := range []string{"repair", "evidence"} {
+		if !strings.Contains(prompts[i], rule) {
+			t.Errorf("%s prompt lacks the by-name environment rule %q:\n%s", name, rule, prompts[i])
+		}
+	}
+}
+
 func TestTestStep_EvidenceAgentCannotClaimAReservedBudgetCutID(t *testing.T) {
 	t.Parallel()
 	dir, baseSHA, headSHA := setupGitRepo(t)
@@ -942,6 +1008,79 @@ func TestTestStep_FixMode(t *testing.T) {
 	}
 	if got := lastCommitMessage(t, dir); got != "no-mistakes(test): fix test failures" {
 		t.Fatalf("last commit message = %q", got)
+	}
+}
+
+// The repair and evidence turns share the scope rules. The repair turn must
+// leave an intent-conflicting repair alone so the evidence turn can ask the user.
+func TestTestStep_RepairScopeContract(t *testing.T) {
+	t.Parallel()
+	for _, fixing := range []bool{false, true} {
+		name := "initial"
+		if fixing {
+			name = "repair"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir, baseSHA, headSHA := setupGitRepo(t)
+			ag := &mockAgent{
+				name: "test",
+				runFn: func(ctx context.Context, opts agent.RunOpts) (*agent.Result, error) {
+					return &agent.Result{Output: json.RawMessage(`{"summary":"repair requires a policy decision","findings":[{"id":"repair-scope","severity":"warning","action":"ask-user","description":"The proposed repair would change reply-default policy beyond the structured-question change."}],"tested":["drove structured-question scenario"],"testing_summary":"scenario failed; policy repair withheld","artifacts":[],"scenarios":[{"name":"reply to a structured question","result":"fail","live":true,"evidence":"reply rejected","reason":""}],"verdict":"no-go"}`)}, nil
+				},
+			}
+			sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
+			sctx.Fixing = fixing
+			sctx.UserIntent = "Structure the question. Do not edit prompts or change reply-default policy."
+			sctx.IntentSource = db.RunIntentSourceAgent
+			if fixing {
+				sctx.PreviousFindings = `{"findings":[{"id":"test-1","severity":"error","action":"auto-fix","description":"structured-question scenario failed"}],"summary":"scenario failed"}`
+			}
+			outcome, err := (&TestStep{}).Execute(sctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantCalls := 1
+			if fixing {
+				wantCalls = 2
+			}
+			if len(ag.calls) != wantCalls {
+				t.Fatalf("agent calls = %d, want %d", len(ag.calls), wantCalls)
+			}
+			for i, call := range ag.calls {
+				for _, want := range []string{
+					"Tests or product code, including shared libraries and prompts, may be fixed",
+					"Do not tune product logic or prompts to a single scenario's literal wording or scripted ordering",
+					"contradict explicit intent, edit a file the intent puts off limits, or change product policy beyond the change under validation",
+					"do not apply or commit that repair",
+					"Later recorded human decisions supersede conflicting original intent",
+					sctx.UserIntent,
+				} {
+					if !strings.Contains(call.Prompt, want) {
+						t.Errorf("call %d missing repair-scope instruction %q", i, want)
+					}
+				}
+			}
+			evidencePrompt := ag.calls[len(ag.calls)-1].Prompt
+			for _, want := range []string{
+				"report a warning finding with action \"ask-user\" instead of making the repair",
+				"Name the proposed repair and the intent restriction or product-policy change that needs a human decision",
+			} {
+				if !strings.Contains(evidencePrompt, want) {
+					t.Errorf("evidence prompt missing %q", want)
+				}
+			}
+			if !outcome.NeedsApproval {
+				t.Fatal("expected the unresolved repair to park for a decision")
+			}
+			var findings Findings
+			if err := json.Unmarshal([]byte(outcome.Findings), &findings); err != nil {
+				t.Fatal(err)
+			}
+			if len(findings.Items) == 0 || findings.Items[0].ID != "repair-scope" || findings.Items[0].Action != types.ActionAskUser {
+				t.Fatalf("scope finding lost its ask-user action: %+v", findings.Items)
+			}
+		})
 	}
 }
 
@@ -1396,5 +1535,138 @@ func TestTestStep_InitialAgent_NoTargetedEvidenceRequiresHonestFinding(t *testin
 		if !strings.Contains(prompt, want) {
 			t.Errorf("expected no-targeted-evidence guidance %q in prompt:\n%s", want, prompt)
 		}
+	}
+}
+
+// A driver's --instructions on a budget-cut answer reach the evidence turn
+// labelled as the driver's guidance, never as the operator's decision.
+func TestBudgetCutGuidanceSection_LabelsDriverInstructions(t *testing.T) {
+	t.Parallel()
+	const userNote = "USER-NOTE validate only checkout"
+	const driverNote = "DRIVER-NOTE skip the docs"
+	for _, tt := range []struct {
+		name              string
+		user, driver      string
+		wantUser, wantDrv bool
+	}{
+		{"driver only", "", driverNote, false, true},
+		{"user only", userNote, "", true, false},
+		{"both", userNote, driverNote, true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			findings := types.Findings{Items: []types.Finding{
+				{ID: types.FindingIDTestAgentTimeout, Severity: "warning", Action: types.ActionAskUser, Description: "budget cut", UserInstructions: tt.user, DriverInstructions: tt.driver},
+				{ID: types.FindingIDTestAgentUnvalidatedWork, Severity: "warning", Action: types.ActionAskUser, Description: "unvalidated", UserInstructions: tt.user, DriverInstructions: tt.driver},
+			}}
+			raw, err := types.MarshalFindingsJSON(findings)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := budgetCutGuidanceSection(&pipeline.StepContext{Fixing: true, PreviousFindings: raw})
+			userHeader := "Operator guidance for this validation (from the decision on the Test agent budget cut):\n"
+			driverHeader := "Driver guidance for this validation (from the agent driving this run"
+			if hasUser := strings.Contains(got, userHeader+userNote+"\n"); hasUser != tt.wantUser {
+				t.Fatalf("user guidance rendered = %v, want %v:\n%s", hasUser, tt.wantUser, got)
+			}
+			if hasDriver := strings.Contains(got, driverHeader) && strings.Contains(got, "not a decision by the user"); hasDriver != tt.wantDrv {
+				t.Fatalf("driver guidance labelled = %v, want %v:\n%s", hasDriver, tt.wantDrv, got)
+			}
+			if tt.driver != "" {
+				if strings.Contains(got, userHeader+driverNote) {
+					t.Fatalf("driver guidance presented as the operator's decision:\n%s", got)
+				}
+				if n := strings.Count(got, driverNote); n != 1 {
+					t.Fatalf("driver note rendered %d times, want once:\n%s", n, got)
+				}
+				if !strings.Contains(got[strings.Index(got, driverHeader):], driverNote) {
+					t.Fatalf("driver note not under the driver header:\n%s", got)
+				}
+			}
+		})
+	}
+}
+
+func TestTestStep_AgentTurnsRaiseTheForegroundCommandLimitToTheirBudget(t *testing.T) {
+	t.Parallel()
+	goVerdict := json.RawMessage(`{"findings":[],"summary":"","tested":["ok"],"testing_summary":"ok","artifacts":[],"scenarios":[{"name":"user runs the command","result":"pass","live":true,"evidence":"ok","reason":""}],"verdict":"go"}`)
+
+	budgets := []struct {
+		name    string
+		timeout time.Duration
+		working time.Duration
+		want    string
+	}{
+		{"stall limit is the larger budget", 7 * time.Minute, 2 * time.Minute, "420000"},
+		{"working limit is the larger budget", 7 * time.Minute, 12 * time.Minute, "720000"},
+	}
+	for _, b := range budgets {
+		wantEnv := []string{"BASH_DEFAULT_TIMEOUT_MS=" + b.want, "BASH_MAX_TIMEOUT_MS=" + b.want}
+		for _, fixing := range []bool{false, true} {
+			name := b.name + "/evidence turn"
+			if fixing {
+				name = b.name + "/repair turn"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				dir, baseSHA, headSHA := setupGitRepo(t)
+				gitCmd(t, dir, "checkout", "--detach", headSHA)
+				var seen [][]string
+				ag := &mockAgent{
+					name: "test",
+					runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
+						seen = append(seen, opts.Env)
+						return &agent.Result{Output: goVerdict}, nil
+					},
+				}
+				sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{Test: "exit 0"})
+				sctx.Fixing = fixing
+				sctx.Config.TestAgentTimeout = b.timeout
+				sctx.Config.TestAgentWorkingTimeout = b.working
+
+				if _, err := (&TestStep{}).Execute(sctx); err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				if len(seen) == 0 {
+					t.Fatal("agent was never invoked")
+				}
+				for i, env := range seen {
+					if !slices.Equal(env, wantEnv) {
+						t.Errorf("agent call %d env = %v, want %v", i, env, wantEnv)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestTestStep_RepairPromptNamesTheRunScopedFullLog pins the read command the
+// repair prompt hands the fix agent: it must select the run explicitly,
+// because the agent runs in the run's own worktree where the implicit
+// current-branch form of `axi logs` cannot resolve a run.
+func TestTestStep_RepairPromptNamesTheRunScopedFullLog(t *testing.T) {
+	t.Parallel()
+	dir, baseSHA, headSHA := setupGitRepo(t)
+	var prompts []string
+	ag := &mockAgent{name: "test", runFn: func(_ context.Context, opts agent.RunOpts) (*agent.Result, error) {
+		prompts = append(prompts, opts.Prompt)
+		if len(prompts) == 1 {
+			return &agent.Result{Output: json.RawMessage(`{"summary":"fix checkout"}`)}, nil
+		}
+		return &agent.Result{Output: json.RawMessage(passingScenarioFindingsJSON)}, nil
+	}}
+	sctx := newTestContextWithDBRecords(t, ag, dir, baseSHA, headSHA, config.Commands{})
+	sctx.Fixing = true
+	sctx.PreviousFindings = `{"findings":[{"id":"test-1","severity":"error","category":"test-command","description":"configured test command failed with exit code 1"}]}`
+
+	if _, err := (&TestStep{}).Execute(sctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(prompts) == 0 || !strings.Contains(prompts[0], "Fix the failing tests") {
+		t.Fatalf("prompts = %q, want a repair turn first", prompts)
+	}
+	want := "`no-mistakes axi logs --run " + sctx.Run.ID + " --step test --full`"
+	if sctx.Run.ID == "" || !strings.Contains(prompts[0], want) {
+		t.Fatalf("repair prompt lacks the run-scoped full-log command %q:\n%s", want, prompts[0])
 	}
 }

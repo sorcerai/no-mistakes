@@ -13,18 +13,34 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/cli"
 	"github.com/kunchenguid/no-mistakes/internal/daemon"
 	"github.com/kunchenguid/no-mistakes/internal/paths"
+	"github.com/kunchenguid/no-mistakes/internal/shellenv"
 	"github.com/kunchenguid/no-mistakes/internal/telemetry"
 	"github.com/kunchenguid/no-mistakes/internal/update"
 )
 
 var cleanupOldExecutable = update.CleanupOldExecutable
 var maybeHandleBackgroundCheck = update.MaybeHandleBackgroundCheck
+var prepareDaemonRunStdio = daemon.PrepareRunStdio
+var runDaemon = daemon.RunRestartable
 
 func main() {
 	os.Exit(run())
 }
 
 func run() int {
+	if handled, exitCode, err := shellenv.RunWindowsCooperativeCommandHelper(os.Args[1:]); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		return exitCode
+	}
+
+	// Export is a storage-only probe, including in release builds. Dispatch
+	// before executable cleanup, background update checks and CLI log creation.
+	if len(os.Args) > 1 && os.Args[1] == "export" {
+		return cli.Execute()
+	}
+
 	_ = cleanupOldExecutable()
 
 	if root, ok, err := daemonLogSinkRootFromArgs(os.Args[1:]); err != nil {
@@ -51,7 +67,14 @@ func run() int {
 				return 1
 			}
 		}
-		if err := daemon.Run(); err != nil {
+		// Before the daemon spawns or writes anything: on Windows, release a
+		// console that exists only for this process and send standard output
+		// without a usable handle to the bootstrap log (issue #1653). Best
+		// effort; the daemon runs either way.
+		if err := prepareDaemonRunStdio(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		if err := runDaemon(); err != nil {
 			writeDaemonRunError(os.Stderr, err)
 			return 1
 		}

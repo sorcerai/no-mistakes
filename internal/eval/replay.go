@@ -216,7 +216,8 @@ func replayOne(ctx context.Context, store *Store, c Case, session Session, candi
 	// object pools, and Store.Prune all live under <NM_HOME>/eval, so a live
 	// sandbox nested there would sit inside the very state it is replaying.
 	// That isolation outranks moving it off the system temp directory; see the
-	// held-scope note in AGENTS.md ("no-mistakes Owns Its Own Scratch").
+	// held-scope note under "no-mistakes Owns Its Own Scratch" in
+	// .agents/skills/test-evidence-storage/SKILL.md.
 	root, err := os.MkdirTemp("", "nm-eval-replay-")
 	if err != nil {
 		evaluation.Error = safeurl.RedactText(fmt.Sprintf("create isolated replay root: %v", err))
@@ -245,7 +246,7 @@ func replayOne(ctx context.Context, store *Store, c Case, session Session, candi
 		evaluation.CompletedAt = time.Now().Unix()
 		return evaluation
 	}
-	cfg, err := replayConfig(c)
+	cfg, err := replayConfig(ctx, c, workDir)
 	if err != nil {
 		evaluation.Error = safeurl.RedactText(err.Error())
 		evaluation.CompletedAt = time.Now().Unix()
@@ -310,6 +311,7 @@ func replayOne(ctx context.Context, store *Store, c Case, session Session, candi
 		StepResultID:          stepResultID,
 		Fixing:                fixing,
 		SkipFixExecution:      fixing,
+		EvalReplay:            true,
 		ReviewStartingHeadSHA: startingHeadSHA,
 		PreviousFindings:      previousFindings,
 		// Keep NM_HOME on the nested sandbox so replay cannot see or mutate
@@ -345,6 +347,7 @@ func replayOne(ctx context.Context, store *Store, c Case, session Session, candi
 			evaluation.InputTokens = int64(observed.usage.InputTokens)
 			evaluation.OutputTokens = int64(observed.usage.OutputTokens)
 			evaluation.CacheReadTokens = int64(observed.usage.CacheReadTokens)
+			evaluation.CacheWriteTokens = int64(observed.usage.CacheCreationTokens)
 			evaluation.FreshInputTokens = int64(observed.freshInputTokens)
 		}
 	}
@@ -465,7 +468,7 @@ func restoreCase(ctx context.Context, store *Store, c Case, root string) (string
 	return workDir, nil
 }
 
-func replayConfig(c Case) (*config.Config, error) {
+func replayConfig(ctx context.Context, c Case, workDir string) (*config.Config, error) {
 	global, err := config.LoadGlobal(filepath.Join(c.Dir, "config", "global.yaml"))
 	if err != nil {
 		return nil, fmt.Errorf("load captured global config: %w", err)
@@ -478,6 +481,11 @@ func replayConfig(c Case) (*config.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load captured repo config: %w", err)
 	}
+	trusted, err := repoConfigAt(ctx, workDir, c.TrustedConfigSHA)
+	if err != nil {
+		return nil, fmt.Errorf("load captured trusted review ignores: %w", err)
+	}
+	repo.TrustedIgnorePatterns = trusted.IgnorePatterns
 	return config.Merge(global, repo), nil
 }
 
@@ -548,10 +556,8 @@ func (a *observedAgent) observeUsage(result *agent.Result) {
 		a.usageMissing = true
 		return
 	}
-	a.usage.InputTokens += result.Usage.InputTokens
-	a.usage.OutputTokens += result.Usage.OutputTokens
-	a.usage.CacheReadTokens += result.Usage.CacheReadTokens
-	a.freshInputTokens += agent.FreshInputTokens(result.Usage.InputTokens, result.Usage.CacheReadTokens)
+	a.usage.Add(result.Usage)
+	a.freshInputTokens += agent.FreshInputTokens(result.Usage.InputTokens, result.Usage.CacheReadTokens+result.Usage.CacheCreationTokens)
 }
 
 func findingCount(raw string) int {
@@ -580,12 +586,13 @@ func (s *Store) persistEvaluation(c Case, evaluation Evaluation) error {
 		reported = 1
 	}
 	_, err := s.db.Exec(`INSERT INTO evaluations
-(id, session_id, case_id, candidate, repeat_number, started_at, completed_at, status, gold_count, true_positive, false_negative, false_positive, pending, tokens_reported, input_tokens, output_tokens, fresh_input_tokens, duration_ms, path)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+(id, session_id, case_id, candidate, repeat_number, started_at, completed_at, status, gold_count, true_positive, false_negative, false_positive, pending, tokens_reported, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, fresh_input_tokens, duration_ms, path)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		evaluation.ID, evaluation.SessionID, evaluation.CaseID, evaluation.Candidate, evaluation.Repeat,
 		evaluation.StartedAt, evaluation.CompletedAt, evaluation.Status, evaluation.GoldCount,
 		evaluation.TruePositive, evaluation.FalseNegative, evaluation.FalsePositive, evaluation.Pending, reported,
-		evaluation.InputTokens, evaluation.OutputTokens, evaluation.FreshInputTokens, evaluation.DurationMS, path)
+		evaluation.InputTokens, evaluation.OutputTokens, evaluation.CacheReadTokens, evaluation.CacheWriteTokens,
+		evaluation.FreshInputTokens, evaluation.DurationMS, path)
 	if err != nil {
 		return fmt.Errorf("record eval result: %w", err)
 	}

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"log/slog"
 	"reflect"
 	"strings"
 	"time"
@@ -14,7 +15,9 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline/steps"
+	"github.com/kunchenguid/no-mistakes/internal/quotarouting"
 	"github.com/kunchenguid/no-mistakes/internal/types"
+	"github.com/kunchenguid/no-mistakes/internal/verificationplan"
 	"github.com/spf13/cobra"
 )
 
@@ -22,13 +25,12 @@ import (
 // can pin the clock when asserting how long a run has been parked.
 var nowUnix = func() int64 { return time.Now().Unix() }
 
-// maxFindingDesc caps a finding description rendered inline. Findings are the
-// decision content at a gate, so the limit is generous; only pathological
-// descriptions get truncated, with the full length disclosed.
-const (
-	maxFindingDesc = 600
-	maxGateSummary = 1200
-)
+// maxGateSummary bounds a step summary in default views. A Test, Lint, or
+// repository gate summary carries up to 64 KiB of command output whose complete
+// copy lives in the step log, so `axi logs --full` is the full-read path.
+// Finding descriptions are deliberately never bounded: they are the decision
+// content a driver must relay verbatim for ask-user findings.
+const maxGateSummary = 1200
 
 // Row types carry `toon` tags so the encoder renders a []row slice as a
 // tabular array (name[N]{cols}:) with one comma-delimited line per element.
@@ -92,36 +94,42 @@ type fixRow struct {
 // stepView is a render-ready view of a single pipeline step, decoupled from
 // whether it came from the daemon (ipc) or the local database.
 type stepView struct {
-	ID               string
-	Name             string
-	Status           string
-	DurationMS       int64
-	WorkScope        string
-	FindingsJSON     string
-	FixSummaries     []string
-	StartedAt        *int64
-	RoundStartedAt   *int64
-	LastActivityAt   *int64
-	LastActivity     string
-	AgentPID         *int
-	RoundCount       int
-	FixRoundCount    int
-	AutoFixLimit     int
-	PendingFixSource string
-	QuietWarning     time.Duration
-	SkipReason       string
+	ID                string
+	Name              string
+	Status            string
+	DurationMS        int64
+	WorkScope         string
+	FindingsJSON      string
+	FixSummaries      []string
+	StartedAt         *int64
+	RoundStartedAt    *int64
+	LastActivityAt    *int64
+	LastActivity      string
+	AgentPID          *int
+	RoundCount        int
+	FixRoundCount     int
+	AutoFixRoundCount int
+	AutoFixLimit      int
+	PendingFixSource  string
+	QuietWarning      time.Duration
+	SkipReason        string
 }
 
 // runView is a render-ready view of a pipeline run.
 type runView struct {
-	PiProfile   *agentcfg.PiProfile
-	ID          string
-	Branch      string
-	Status      string
-	HeadSHA     string
-	PRURL       string
-	CIReady     bool
-	CIReadyNoCI bool
+	PiProfile        *agentcfg.PiProfile
+	ReviewerProfile  *agentcfg.ReviewerProfile
+	VerificationPlan *verificationplan.Snapshot
+	// QuotaRouting is the run's parsed quota-aware ordering record, nil when
+	// the feature was off for this run.
+	QuotaRouting *quotarouting.Record
+	ID           string
+	Branch       string
+	Status       string
+	HeadSHA      string
+	PRURL        string
+	CIReady      bool
+	CIReadyNoCI  bool
 	// AwaitingAgentSince is the unix-seconds time the run parked at a gate
 	// awaiting the driving agent, or nil when the run is not parked. It powers
 	// the top-level parked signal in the run object.
@@ -133,6 +141,8 @@ type runView struct {
 	// genuinely green run in agent-facing output.
 	CIOverrideReason   string
 	TestOverrideReason string
+	RetryOf            *ipc.RunRetryInfo
+	RetriedBy          string
 }
 
 func runViewFromIPC(r *ipc.RunInfo) runView {
@@ -147,26 +157,36 @@ func runViewFromIPC(r *ipc.RunInfo) runView {
 		CIOverrideReason:   r.CIOverrideReason,
 		TestOverrideReason: r.TestOverrideReason,
 		PiProfile:          r.PiProfile,
+		ReviewerProfile:    r.ReviewerProfile,
+		VerificationPlan:   r.VerificationPlan,
+		RetryOf:            r.RetryOf,
+		RetriedBy:          r.RetriedBy,
+	}
+	if payload, err := quotarouting.ParseRecord(r.QuotaRouting); err != nil {
+		slog.Warn("run carries an unreadable quota routing record", "run", r.ID, "error", err)
+	} else if payload != nil {
+		rv.QuotaRouting = payload
 	}
 	if r.PRURL != nil {
 		rv.PRURL = *r.PRURL
 	}
 	for _, s := range r.Steps {
 		sv := stepView{
-			ID:               s.ID,
-			Name:             string(s.StepName),
-			Status:           string(s.Status),
-			FixSummaries:     s.FixSummaries,
-			StartedAt:        s.StartedAt,
-			RoundStartedAt:   s.RoundStartedAt,
-			LastActivityAt:   s.LastActivityAt,
-			AgentPID:         s.AgentPID,
-			RoundCount:       s.RoundCount,
-			FixRoundCount:    s.FixRoundCount,
-			AutoFixLimit:     s.AutoFixLimit,
-			PendingFixSource: s.PendingFixSource,
-			WorkScope:        s.WorkScope,
-			SkipReason:       s.SkipReason,
+			ID:                s.ID,
+			Name:              string(s.StepName),
+			Status:            string(s.Status),
+			FixSummaries:      s.FixSummaries,
+			StartedAt:         s.StartedAt,
+			RoundStartedAt:    s.RoundStartedAt,
+			LastActivityAt:    s.LastActivityAt,
+			AgentPID:          s.AgentPID,
+			RoundCount:        s.RoundCount,
+			FixRoundCount:     s.FixRoundCount,
+			AutoFixRoundCount: s.AutoFixRoundCount,
+			AutoFixLimit:      s.AutoFixLimit,
+			PendingFixSource:  s.PendingFixSource,
+			WorkScope:         s.WorkScope,
+			SkipReason:        s.SkipReason,
 		}
 		if s.LastActivity != nil {
 			sv.LastActivity = *s.LastActivity
@@ -185,11 +205,18 @@ func runViewFromIPC(r *ipc.RunInfo) runView {
 func runViewFromDB(r *db.Run, steps []*db.StepResult, database *db.DB) runView {
 	rv := runView{
 		PiProfile:          r.PiProfile,
+		ReviewerProfile:    r.ReviewerProfile,
+		VerificationPlan:   r.VerificationPlan,
 		ID:                 r.ID,
 		Branch:             r.Branch,
 		Status:             string(r.Status),
 		HeadSHA:            r.HeadSHA,
 		AwaitingAgentSince: r.AwaitingAgentSince,
+	}
+	if payload, err := quotarouting.ParseRecord(r.QuotaRouting); err != nil {
+		slog.Warn("run carries an unreadable quota routing record", "run", r.ID, "error", err)
+	} else if payload != nil {
+		rv.QuotaRouting = payload
 	}
 	if r.PRURL != nil {
 		rv.PRURL = *r.PRURL
@@ -410,15 +437,18 @@ func (s stepView) agentPIDString() string {
 
 func (s stepView) roundSummary() string {
 	if s.Status == string(types.StepStatusFixing) {
-		attempt := s.FixRoundCount
-		if s.PendingFixSource != "" {
-			attempt++
-		}
 		if s.PendingFixSource == db.RoundSelectionSourceAutoFix {
+			// The executor's budget counts only auto-fix selections, the pending one
+			// included: an operator-started fix also carries an auto_fix trigger.
+			attempt := s.AutoFixRoundCount
 			if s.AutoFixLimit > 0 {
 				return fmt.Sprintf("auto-fix %d/%d", attempt, s.AutoFixLimit)
 			}
 			return fmt.Sprintf("auto-fix %d", attempt)
+		}
+		attempt := s.FixRoundCount
+		if s.PendingFixSource != "" {
+			attempt++
 		}
 		if attempt > 0 {
 			return fmt.Sprintf("fix %d", attempt)
@@ -487,10 +517,42 @@ func runObjectFieldWithKey(key string, rv runView) toon.Field {
 	if rv.TestOverrideReason != "" {
 		fields = append(fields, toon.Field{Key: "test_override_reason", Value: rv.TestOverrideReason})
 	}
+	if r := rv.RetryOf; r != nil {
+		fields = append(fields, toon.Field{Key: "retry_of", Value: toon.NewObject(
+			toon.Field{Key: "run", Value: r.RunID},
+			toon.Field{Key: "step", Value: string(r.Step)},
+			toon.Field{Key: "failed_round", Value: r.Round},
+			toon.Field{Key: "checkpoint_head", Value: shortSHA(r.CheckpointHeadSHA)},
+		)})
+	}
+	if rv.RetriedBy != "" {
+		fields = append(fields, toon.Field{Key: "retried_by", Value: rv.RetriedBy})
+	}
+	if p := rv.VerificationPlan; p != nil {
+		fields = append(fields, toon.Field{Key: "verification_plan", Value: toon.NewObject(
+			toon.Field{Key: "path", Value: p.Path},
+			toon.Field{Key: "sha256", Value: p.SHA256},
+			toon.Field{Key: "source_path", Value: p.SourcePath},
+			toon.Field{Key: "captured_at", Value: p.CapturedAt},
+		)})
+	} else {
+		fields = append(fields, toon.Field{Key: "verification_plan", Value: "none"})
+	}
 	if rv.PiProfile != nil {
 		fields = append(fields, toon.Field{Key: "pi_profile", Value: toon.NewObject(
 			toon.Field{Key: "model", Value: rv.PiProfile.Model},
 			toon.Field{Key: "effort", Value: string(rv.PiProfile.Effort)},
+		)})
+	}
+	if rv.QuotaRouting != nil {
+		// The primary's quota selection remains independent of the reviewer.
+		fields = append(fields, quotaRoutingField(rv.QuotaRouting))
+	}
+	if rv.ReviewerProfile != nil {
+		fields = append(fields, toon.Field{Key: "reviewer_profile", Value: toon.NewObject(
+			toon.Field{Key: "agent", Value: string(rv.ReviewerProfile.Agent)},
+			toon.Field{Key: "model", Value: rv.ReviewerProfile.Model},
+			toon.Field{Key: "effort", Value: string(rv.ReviewerProfile.Effort)},
 		)})
 	}
 	if rv.PRURL != "" {
@@ -517,6 +579,80 @@ func runObjectFieldWithKey(key string, rv runView) toon.Field {
 		fields = append(fields, toon.Field{Key: "active_steps", Value: activeRows})
 	}
 	return toon.Field{Key: key, Value: toon.NewObject(fields...)}
+}
+
+// quotaRoutingField renders the run's quota-aware ordering outcome: the
+// choice, why the order is what it is, the per-candidate evidence table, and
+// any mid-run switches. Everything here is local-only data the daemon already
+// holds; nothing in the record names a prompt, output, or credential.
+func quotaRoutingField(record *quotarouting.Record) toon.Field {
+	fields := []toon.Field{
+		{Key: "enabled", Value: record.Enabled},
+		{Key: "choice", Value: record.Choice},
+		{Key: "reason", Value: record.Reason},
+	}
+	if len(record.Order) > 0 {
+		fields = append(fields, toon.Field{Key: "order", Value: strings.Join(record.Order, ", ")})
+	}
+	candidates := make([]quotaCandidateRow, 0, len(record.Candidates))
+	for _, c := range record.Candidates {
+		row := quotaCandidateRow{
+			Agent:    string(c.Agent),
+			Provider: c.Provider,
+			Account:  c.Account,
+			Scope:    c.Scope,
+			Runway:   c.Runway,
+			Status:   quotaCandidateStatus(c),
+			Reason:   c.Reason,
+		}
+		if c.Remaining != nil {
+			row.Remaining = fmt.Sprintf("%.0f%%", *c.Remaining)
+		}
+		if c.SpendPriority != nil {
+			row.SpendPriority = fmt.Sprintf("%.2f", *c.SpendPriority)
+		}
+		candidates = append(candidates, row)
+	}
+	if len(candidates) > 0 {
+		fields = append(fields, toon.Field{Key: "candidates", Value: candidates})
+	}
+	if len(record.Switches) > 0 {
+		switches := make([]quotaSwitchRow, 0, len(record.Switches))
+		for _, s := range record.Switches {
+			switches = append(switches, quotaSwitchRow{From: s.From, To: s.To, Reason: s.Reason})
+		}
+		fields = append(fields, toon.Field{Key: "switches", Value: switches})
+	}
+	return toon.Field{Key: "quota_routing", Value: toon.NewObject(fields...)}
+}
+
+func quotaCandidateStatus(c quotarouting.Evidence) string {
+	switch {
+	case !c.Eligible:
+		return "ineligible"
+	case c.Rankable:
+		return "ranked"
+	default:
+		return "unranked"
+	}
+}
+
+type quotaCandidateRow struct {
+	Agent         string `toon:"agent"`
+	Provider      string `toon:"provider"`
+	Account       string `toon:"account"`
+	Scope         string `toon:"scope"`
+	Remaining     string `toon:"remaining"`
+	SpendPriority string `toon:"spend_priority"`
+	Runway        string `toon:"runway"`
+	Status        string `toon:"status"`
+	Reason        string `toon:"reason"`
+}
+
+type quotaSwitchRow struct {
+	From   string `toon:"from"`
+	To     string `toon:"to"`
+	Reason string `toon:"reason"`
 }
 
 func (rv runView) automaticSkips() []axiapi.AutomaticSkip {
@@ -546,27 +682,62 @@ func (rv runView) stepStates() []axiapi.StepState {
 // gateFields renders the active approval gate: the awaiting step, its findings
 // table, and the next-step commands an agent can run to clear it.
 func gateFields(gate stepView) []toon.Field {
+	return gateFieldsForRun(gate, "")
+}
+
+// gateFieldsForRun renders the gate with every follow-up command that accepts
+// --run carrying runID, so a caller that selected the run by id keeps naming it.
+func gateFieldsForRun(gate stepView, runID string) []toon.Field {
+	respond := "no-mistakes axi respond" + runFlag(runID)
+	coverageHelp := "Run `" + respond + " --action complete-coverage` to review only the remaining paths using stored coverage for this source"
 	help := []string{
-		"Run `no-mistakes axi respond --action approve` to accept this step and continue",
-		"Run `no-mistakes axi respond --action fix --findings <ids>` to have the pipeline fix the selected findings (do not edit files yourself)",
+		"Run `" + respond + " --action approve` to accept this step and continue",
+		"Run `" + respond + " --action fix --findings <ids> [--ignore <ids>]` to have the pipeline fix the selected findings (do not edit files yourself); list every finding below in `--findings` or `--ignore`, unless an earlier round of this step already decided it, and a finding that round chose to fix cannot be declined by a later response",
 	}
-	if pipeline.HasProtectedPathRefusal(gate.FindingsJSON) {
+	if pipeline.HasReviewFixRoundLimit(gate.FindingsJSON) {
 		help = []string{
-			"Protected-path refusals require an explicit operator response; Approve is rejected.",
-			"Have the operator inspect and resolve the reported protected-path edit through the repository's authorized workflow, then run `no-mistakes axi respond --action fix` to retry the refused step, including its commit and publication.",
+			"The total Review fix-round budget is exhausted; further fix requests are refused and automatic resolvers leave this gate parked. Remaining findings are unchanged.",
+			"Inspect the remaining findings, then explicitly run `" + respond + " --action approve` to accept them, or abort the run. A new run gets a new budget; changing config does not extend this run.",
 		}
 	}
-	skip := "Run `no-mistakes axi respond --action skip` to skip this step"
+	if pipeline.CanContinueReviewCoverage(types.StepName(gate.Name), gate.FindingsJSON) {
+		help = append([]string{coverageHelp}, help...)
+	}
+	// A review parked in waiting-on-answers is not asking for a verdict: its
+	// reviewer asked questions and cannot finish without them. Approving or
+	// fixing would discard the pass it paused, so answering leads the help.
+	// Keyed on the shared predicate, the same one the two auto-resolve paths
+	// read, rather than on a second rendering of the questions: each open
+	// question is already a finding in the rows below, carrying its id and the
+	// options the reviewer stated.
+	if pipeline.HasUnansweredReviewQuestion(gate.FindingsJSON) {
+		answerScope := ""
+		if runID != "" {
+			answerScope = fmt.Sprintf(" (`axi answer` has no --run form: run it in the clone of run %s)", runID)
+		}
+		help = append([]string{
+			"This review is waiting on answers to the question(s) its reviewer asked; each is a `question-<id>` finding below. Answer each with `no-mistakes axi answer --question <id> --answer \"<one of its options>\"`" + answerScope + " and the same reviewer resumes and finishes its pass; the answer that closes the last one blocks like `axi respond` and returns the next gate or outcome",
+			"Do not approve or fix to get past a review question: that throws away the paused review pass instead of answering it",
+		}, help...)
+	}
+	if pipeline.HasProtectedPathRefusal(gate.FindingsJSON) {
+		next := "Have the operator inspect and resolve the reported protected-path edit through the repository's authorized workflow, then run `" + respond + " --action fix` to retry the refused step, including its commit and publication."
+		if pipeline.HasReviewFixRoundLimit(gate.FindingsJSON) {
+			next = "The total Review fix-round budget is exhausted, so a fix request is refused and cannot retry the refused step. Skip this step or run `no-mistakes axi abort" + runFlag(runID) + "` to stop the run. A new run gets a new budget; changing config does not extend this run."
+		}
+		help = []string{"Protected-path refusals require an explicit operator response; Approve is rejected.", next}
+	}
+	skip := "Run `" + respond + " --action skip` to skip this step"
 	if pipeline.HasUnvalidatedWorkRefusal(gate.FindingsJSON) {
 		help = []string{
 			"Approve is rejected: the run worktree holds work a timed-out Test agent left that no Test turn validated, and approval would publish it. The findings name that work and how to inspect it.",
-			"Run `no-mistakes axi respond --action fix --findings <ids>` to validate that work (do not edit files yourself), or `no-mistakes axi abort` to stop the run",
+			"Run `" + respond + " --action fix --findings <ids>` to validate that work (do not edit files yourself), or `no-mistakes axi abort" + runFlag(runID) + "` to stop the run",
 		}
 		skip = "Do not skip this step: the steps after Test would commit and publish the unvalidated work, so skipping needs the operator's explicit decision"
 	}
 	return gateFieldsWithHelp(gate, append(help,
 		skip,
-		fmt.Sprintf("Run `%s` to read the full step log", axiLogsFullCommand(gate.Name, "")),
+		fmt.Sprintf("Run `%s` to read the complete step summary and log", axiLogsFullCommand(gate.Name, runID)),
 		"A long-running call is working, not stalled - background it if your harness needs to, but the run never advances past a gate on its own. Read every return; on a `gate:`, respond; loop until an `outcome:`.",
 		preserveGateFixCommitsGuidance,
 	))
@@ -574,8 +745,8 @@ func gateFields(gate stepView) []toon.Field {
 
 func inspectionOnlyGateFields(gate stepView, runID string) []toon.Field {
 	return gateFieldsWithHelp(gate, []string{
-		fmt.Sprintf("The explicitly selected gate for run %s is inspection-only; no run-scoped response command exists", runID),
-		fmt.Sprintf("Run `%s` to read the full step log", axiLogsFullCommand(gate.Name, runID)),
+		fmt.Sprintf("The explicitly selected gate for run %s is inspection-only here; respond with `no-mistakes axi respond --run %s --action approve|fix|skip`", runID, runID),
+		fmt.Sprintf("Run `%s` to read the complete step summary and log", axiLogsFullCommand(gate.Name, runID)),
 	})
 }
 
@@ -597,22 +768,62 @@ func gateFieldsWithHelp(gate stepView, help []string) []toon.Field {
 	if gate.Name == string(types.StepReview) {
 		gfields = append(gfields, toon.Field{Key: "note", Value: "Review auto-fix is disabled by default (`auto_fix.review: 0`; a repo or global `auto_fix.review > 0` override re-enables it), so blocking and ask-user review findings park for your decision rather than being silently self-fixed."})
 	}
-	rows := make([]findingRow, 0, len(parsed.Items))
-	for _, f := range parsed.Items {
-		rows = append(rows, findingRow{
-			ID:          f.ID,
-			Severity:    f.Severity,
-			File:        f.File,
-			Action:      f.Action,
-			Description: truncate(f.Description, maxFindingDesc),
-		})
-	}
-	gfields = append(gfields, toon.Field{Key: "findings", Value: rows})
+	gfields = append(gfields, toon.Field{Key: "findings", Value: findingRows(parsed.Items)})
 
 	return []toon.Field{
 		{Key: "gate", Value: toon.NewObject(gfields...)},
 		{Key: "help", Value: help},
 	}
+}
+
+func findingRows(items []types.Finding) []findingRow {
+	rows := make([]findingRow, 0, len(items))
+	for _, f := range items {
+		rows = append(rows, findingRow{
+			ID:          f.ID,
+			Severity:    f.Severity,
+			File:        f.File,
+			Action:      f.Action,
+			Description: f.Description,
+		})
+	}
+	return rows
+}
+
+// recordedFindingsFields renders a step's persisted summary and findings for
+// `axi logs`, which keeps them readable after the gate resolves and for any
+// explicitly selected run. It reports whether the summary was bounded.
+// Unparseable findings surface as a findings_error field rather than vanishing,
+// so a damaged record does not read as a step that recorded nothing.
+func recordedFindingsFields(findingsJSON string, full bool) ([]toon.Field, bool) {
+	if findingsJSON == "" {
+		return nil, false
+	}
+	parsed, err := types.ParseFindingsJSON(findingsJSON)
+	if err != nil {
+		return []toon.Field{{Key: "findings_error", Value: fmt.Sprintf("recorded findings could not be parsed: %v", err)}}, false
+	}
+	var fields []toon.Field
+	bounded := false
+	if parsed.Summary != "" {
+		summary := parsed.Summary
+		if !full {
+			summary = truncate(summary, maxGateSummary)
+			bounded = summary != parsed.Summary
+		}
+		fields = append(fields, toon.Field{Key: "summary", Value: summary})
+	}
+	if len(parsed.Items) > 0 {
+		fields = append(fields, toon.Field{Key: "findings", Value: findingRows(parsed.Items)})
+	}
+	return fields, bounded
+}
+
+func runFlag(runID string) string {
+	if runID == "" {
+		return ""
+	}
+	return " --run " + runID
 }
 
 func axiLogsFullCommand(step, runID string) string {

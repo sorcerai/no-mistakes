@@ -56,7 +56,9 @@ func newTriggerFixture(t *testing.T, gateHasHead bool) *triggerFixture {
 	t.Helper()
 	dir := t.TempDir()
 	cliGit(t, dir, "init", "-b", "main")
-	cliGit(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "initial")
+	cliGit(t, dir, "config", "user.name", "Test")
+	cliGit(t, dir, "config", "user.email", "test@example.com")
+	cliGit(t, dir, "commit", "--allow-empty", "-m", "initial")
 	base := cliGit(t, dir, "rev-parse", "HEAD")
 
 	p := paths.WithRoot(makeSocketSafeTempDir(t))
@@ -83,7 +85,7 @@ func newTriggerFixture(t *testing.T, gateHasHead bool) *triggerFixture {
 	cliGit(t, dir, "remote", "add", gate.RemoteName, gateDir)
 
 	cliGit(t, dir, "checkout", "-b", triggerFixtureBranch)
-	cliGit(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "feature work")
+	cliGit(t, dir, "commit", "--allow-empty", "-m", "feature work")
 	head := cliGit(t, dir, "rev-parse", "HEAD")
 	if gateHasHead {
 		cliGit(t, dir, "push", gate.RemoteName, "refs/heads/"+triggerFixtureBranch)
@@ -100,6 +102,7 @@ func newTriggerFixture(t *testing.T, gateHasHead bool) *triggerFixture {
 
 	f := &triggerFixture{t: t, d: d, dir: dir, gateDir: gateDir, head: head, oldRun: oldRun}
 	srv := ipc.NewServer()
+	serveTranscriptHomesProbe(srv)
 	srv.Handle(ipc.MethodHealth, func(context.Context, json.RawMessage) (interface{}, error) {
 		return &ipc.HealthResult{Status: "ok"}, nil
 	})
@@ -178,7 +181,7 @@ func (f *triggerFixture) insertRun(status types.RunStatus) *db.Run {
 }
 
 func (f *triggerFixture) trigger(ctx context.Context) (string, error) {
-	return triggerRun(ctx, f.env, triggerFixtureBranch, nil, "probe launch", "")
+	return triggerRun(ctx, f.env, triggerFixtureBranch, nil, "probe launch", "", false, "", nil)
 }
 
 func (f *triggerFixture) runCount() int {

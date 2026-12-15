@@ -1,12 +1,76 @@
 package db
 
 import (
+	"database/sql"
+	"errors"
 	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/kunchenguid/no-mistakes/internal/buildinfo"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
+
+func TestReadOnlyRunsBeforeAdditiveMigrations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.sqlite")
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	if _, err := legacy.Exec(`
+		CREATE TABLE runs (
+			id TEXT PRIMARY KEY, repo_id TEXT NOT NULL, branch TEXT NOT NULL,
+			head_sha TEXT NOT NULL, base_sha TEXT NOT NULL, status TEXT NOT NULL,
+			pr_url TEXT, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+		);
+		INSERT INTO runs VALUES ('run-1', 'repo-1', 'feature', 'head', 'base', 'running', NULL, NULL, 1, 2);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	want := &Run{ID: "run-1", RepoID: "repo-1", Branch: "feature", HeadSHA: "head", BaseSHA: "base", Status: types.RunRunning, CreatedAt: 1, UpdatedAt: 2}
+	for name, read := range map[string]func() ([]*Run, error){
+		"id": func() ([]*Run, error) {
+			r, err := reader.GetRun("run-1")
+			return []*Run{r}, err
+		},
+		"repository": func() ([]*Run, error) { return reader.GetRunsByRepo("repo-1") },
+		"head":       func() ([]*Run, error) { return reader.GetRunsByRepoHead("repo-1", "feature", "head") },
+		"active branch": func() ([]*Run, error) {
+			r, err := reader.GetActiveRun("repo-1", "feature")
+			return []*Run{r}, err
+		},
+		"active repository": func() ([]*Run, error) {
+			r, err := reader.GetActiveRun("repo-1", "")
+			return []*Run{r}, err
+		},
+		"all active": reader.GetActiveRuns,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || !reflect.DeepEqual(got[0], want) {
+				t.Fatalf("read = %+v, want original run with zero-valued added fields %+v", got, want)
+			}
+		})
+	}
+	var columns int
+	if err := legacy.QueryRow("SELECT count(*) FROM pragma_table_info('runs')").Scan(&columns); err != nil {
+		t.Fatal(err)
+	}
+	if columns != 10 {
+		t.Fatalf("read-only queries migrated the runs table to %d columns", columns)
+	}
+}
 
 func TestRunInsertAndGet(t *testing.T) {
 	d := openTestDB(t)
@@ -61,6 +125,304 @@ func TestRunInsertAndUpdatePreserveBuildIdentity(t *testing.T) {
 	}
 }
 
+func TestUpdateRunClosingIssueRefsNormalizesAndPersists(t *testing.T) {
+	d := openTestDB(t)
+	repo, _ := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
+	run, err := d.InsertRun(repo.ID, "feature", "abc123", "def456")
+	if err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+
+	if err := d.UpdateRunClosingIssueRefs(run.ID, []string{" 42 ", "owner/repo#7", "42"}); err != nil {
+		t.Fatalf("update closing issue references: %v", err)
+	}
+	got, err := d.GetRun(run.ID)
+	if err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if refs := strings.Join(got.ClosingIssueRefs, ","); refs != "42,owner/repo#7" {
+		t.Fatalf("closing issue references = %q, want canonical deduplicated refs", refs)
+	}
+}
+
+func TestMergeRunClosingIssueRefsPreservesEarlierValues(t *testing.T) {
+	d := openTestDB(t)
+	repo, _ := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
+	run, err := d.InsertRun(repo.ID, "feature", "abc123", "def456")
+	if err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+	if err := d.UpdateRunClosingIssueRefs(run.ID, []string{"42", "owner/repo#7"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MergeRunClosingIssueRefs(run.ID, []string{"99", "OWNER/REPO#7"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.GetRun(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refs := strings.Join(got.ClosingIssueRefs, ","); refs != "42,99,owner/repo#7" {
+		t.Fatalf("merged closing issue references = %q", refs)
+	}
+}
+
+// `axi run --closes` re-sends the same references after a fresh run already
+// recorded them from its push options. Once claimed, a reference that is
+// already recorded is accepted (it is in the composed body); only a NEW one
+// is refused.
+func TestMergeRunClosingIssueRefsAfterClaimAcceptsOnlyRecordedRefs(t *testing.T) {
+	d := openTestDB(t)
+	repo, _ := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
+	run, err := d.InsertRun(repo.ID, "feature", "abc123", "def456")
+	if err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+	if err := d.UpdateRunClosingIssueRefs(run.ID, []string{"42", "owner/repo#7"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ClaimClosingIssueRefsForPRBody(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MergeRunClosingIssueRefs(run.ID, []string{"OWNER/REPO#7", "42"}); err != nil {
+		t.Fatalf("recorded refs after claim = %v, want accepted", err)
+	}
+	if err := d.MergeRunClosingIssueRefs(run.ID, []string{"42", "99"}); !errors.Is(err, ErrClosingIssueRefsLocked) {
+		t.Fatalf("new ref after claim = %v, want ErrClosingIssueRefsLocked", err)
+	}
+}
+
+// The reattach race: an `axi run --closes` update that lands after the PR step
+// has already sampled the closing issue references can no longer reach the composed body,
+// so it must fail closed instead of reporting a write the PR will never show.
+func TestUpdateRunClosingIssueRefsFailsClosedAfterPRBodyClaim(t *testing.T) {
+	d := openTestDB(t)
+	repo, _ := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
+	run, err := d.InsertRun(repo.ID, "feature", "abc123", "def456")
+	if err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+
+	// The PR step composes the body, claiming whatever was set at that moment.
+	claimed, err := d.ClaimClosingIssueRefsForPRBody(run.ID)
+	if err != nil {
+		t.Fatalf("claim closing issue references: %v", err)
+	}
+	if len(claimed) != 0 {
+		t.Fatalf("claimed = %q, want empty", claimed)
+	}
+
+	// The reattach update arrives too late.
+	err = d.UpdateRunClosingIssueRefs(run.ID, []string{"42"})
+	if !errors.Is(err, ErrClosingIssueRefsLocked) {
+		t.Fatalf("update after claim = %v, want ErrClosingIssueRefsLocked", err)
+	}
+	if err := d.MergeRunClosingIssueRefs(run.ID, []string{"42"}); !errors.Is(err, ErrClosingIssueRefsLocked) {
+		t.Fatalf("merge after claim = %v, want ErrClosingIssueRefsLocked", err)
+	}
+	got, err := d.GetRun(run.ID)
+	if err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if len(got.ClosingIssueRefs) != 0 {
+		t.Fatalf("closing issue references = %#v, want empty: a refused update must not persist", got.ClosingIssueRefs)
+	}
+}
+
+// A database created before the claim column gains it on reopen, and its
+// pre-existing runs read back as unclaimed so a run that was already in flight
+// during an upgrade can still receive its closing issue references.
+func TestOpenMigratesClosingIssueRefsLockedAtColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	repo, err := d.InsertRepo("/tmp/repo", "https://github.com/test/repo", "main")
+	if err != nil {
+		t.Fatalf("insert repo: %v", err)
+	}
+	run, err := d.InsertRun(repo.ID, "feature", "abc123", "def456")
+	if err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+	// Simulate a pre-claim database.
+	if _, err := d.sql.Exec(`ALTER TABLE runs DROP COLUMN closing_issue_refs_locked_at`); err != nil {
+		t.Fatalf("drop column: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	d, err = Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer d.Close()
+
+	got, err := d.GetRun(run.ID)
+	if err != nil {
+		t.Fatalf("get after migration: %v", err)
+	}
+	if got.ClosingIssueRefsLockedAt != nil {
+		t.Fatalf("migrated run = %#v, want unclaimed", got.ClosingIssueRefsLockedAt)
+	}
+	// An in-flight run from before the upgrade still accepts its closing issue references.
+	if err := d.UpdateRunClosingIssueRefs(run.ID, []string{"42"}); err != nil {
+		t.Fatalf("update after migration: %v", err)
+	}
+	claimed, err := d.ClaimClosingIssueRefsForPRBody(run.ID)
+	if err != nil {
+		t.Fatalf("claim after migration: %v", err)
+	}
+	if strings.Join(claimed, ",") != "42" {
+		t.Fatalf("claimed = %q, want 42", claimed)
+	}
+}
+
+// An update that wins the race must still apply, and the claim must observe it.
+func TestClaimClosingIssueRefsForPRBodyObservesEarlierUpdate(t *testing.T) {
+	d := openTestDB(t)
+	repo, _ := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
+	run, err := d.InsertRun(repo.ID, "feature", "abc123", "def456")
+	if err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+
+	if err := d.UpdateRunClosingIssueRefs(run.ID, []string{"42"}); err != nil {
+		t.Fatalf("update closing issue references: %v", err)
+	}
+	claimed, err := d.ClaimClosingIssueRefsForPRBody(run.ID)
+	if err != nil {
+		t.Fatalf("claim closing issue references: %v", err)
+	}
+	if strings.Join(claimed, ",") != "42" {
+		t.Fatalf("claimed = %q, want 42", claimed)
+	}
+}
+
+// The claim is idempotent: a PR step that runs again (resume, or updating an
+// existing PR) recomposes from the value it already claimed.
+func TestClaimClosingIssueRefsForPRBodyIsIdempotent(t *testing.T) {
+	d := openTestDB(t)
+	repo, _ := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
+	run, err := d.InsertRun(repo.ID, "feature", "abc123", "def456")
+	if err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+	if err := d.UpdateRunClosingIssueRefs(run.ID, []string{"42"}); err != nil {
+		t.Fatalf("update closing issue references: %v", err)
+	}
+
+	first, err := d.ClaimClosingIssueRefsForPRBody(run.ID)
+	if err != nil {
+		t.Fatalf("first claim: %v", err)
+	}
+	second, err := d.ClaimClosingIssueRefsForPRBody(run.ID)
+	if err != nil {
+		t.Fatalf("second claim: %v", err)
+	}
+	if strings.Join(first, ",") != "42" || strings.Join(second, ",") != "42" {
+		t.Fatalf("claims = %q/%q, want 42/42", first, second)
+	}
+}
+
+// Exactly one of N concurrent reattach updates racing a claim may report
+// success, and the composed body must carry whatever the claim returned.
+func TestUpdateRunClosingIssueRefsConcurrentWithClaimNeverReportsAPhantomWrite(t *testing.T) {
+	d := openTestDB(t)
+	repo, _ := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
+	run, err := d.InsertRun(repo.ID, "feature", "abc123", "def456")
+	if err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	accepted := 0
+	var claimed []string
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		got, err := d.ClaimClosingIssueRefsForPRBody(run.ID)
+		if err != nil {
+			t.Errorf("claim closing issue references: %v", err)
+			return
+		}
+		mu.Lock()
+		claimed = got
+		mu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		switch err := d.UpdateRunClosingIssueRefs(run.ID, []string{"42"}); {
+		case err == nil:
+			mu.Lock()
+			accepted++
+			mu.Unlock()
+		case errors.Is(err, ErrClosingIssueRefsLocked):
+			// Correctly refused: it lost the race to the claim.
+		default:
+			t.Errorf("update closing issue references: %v", err)
+		}
+	}()
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	// The invariant: a reported success must be visible to the PR body.
+	if accepted == 1 && strings.Join(claimed, ",") != "42" {
+		t.Fatalf("update reported success but claim saw %q: the PR body would omit the reference", claimed)
+	}
+	if accepted == 0 && len(claimed) != 0 {
+		t.Fatalf("update was refused but claim saw %q", claimed)
+	}
+}
+
+func TestUpdateRunClosingIssueRefsClearsBlankValue(t *testing.T) {
+	d := openTestDB(t)
+	repo, _ := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
+	run, err := d.InsertRun(repo.ID, "feature", "abc123", "def456")
+	if err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+	if err := d.UpdateRunClosingIssueRefs(run.ID, []string{"42"}); err != nil {
+		t.Fatalf("set closing issue references: %v", err)
+	}
+
+	if err := d.UpdateRunClosingIssueRefs(run.ID, nil); err != nil {
+		t.Fatalf("clear closing issue references: %v", err)
+	}
+	got, err := d.GetRun(run.ID)
+	if err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if len(got.ClosingIssueRefs) != 0 {
+		t.Fatalf("closing issue references = %#v, want empty", got.ClosingIssueRefs)
+	}
+}
+
+func TestUpdateRunClosingIssueRefsRejectsNonDecimalInput(t *testing.T) {
+	d := openTestDB(t)
+	repo, _ := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
+	run, err := d.InsertRun(repo.ID, "feature", "abc123", "def456")
+	if err != nil {
+		t.Fatalf("insert run: %v", err)
+	}
+
+	if err := d.UpdateRunClosingIssueRefs(run.ID, []string{"42 Fixes #99"}); err == nil {
+		t.Fatal("expected malformed closing issue references to fail")
+	}
+	got, err := d.GetRun(run.ID)
+	if err != nil {
+		t.Fatalf("get run: %v", err)
+	}
+	if len(got.ClosingIssueRefs) != 0 {
+		t.Fatalf("invalid closing issue references were persisted: %#v", got.ClosingIssueRefs)
+	}
+}
+
 func TestInsertRunWithIntent(t *testing.T) {
 	d := openTestDB(t)
 	repo, _ := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
@@ -98,25 +460,25 @@ func TestLaunchNonceBindingClaimsOnceAndPreservesLegacyRows(t *testing.T) {
 	if got, err := d.GetRun(legacy.ID); err != nil || got.LaunchNonce != nil || got.LaunchValidationGeneration != nil || got.LaunchIntentDigest != nil {
 		t.Fatalf("legacy launch binding = %#v, err = %v", got, err)
 	}
-	if claim, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "legacy-nonce", "legacy-head", "generation-1", "digest", ""); err != nil || claimed || claim != nil {
+	if claim, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "legacy-nonce", "legacy-head", "generation-1", "digest", "", false); err != nil || claimed || claim != nil {
 		t.Fatalf("legacy receipt claim = %#v, claimed=%v, err=%v", claim, claimed, err)
 	}
 
 	const generation = "generation-001"
 	const intentDigest = "intent-digest"
 	intent := RunIntent{Summary: "exact persisted intent\n", Source: RunIntentSourceAgent, Score: 1}
-	run, err := d.InsertRunWithIntentAndLaunchNonce(repo.ID, "feature", "head", "base", &intent, "nonce-1", generation, intentDigest, "")
+	run, err := d.InsertRunWithIntentAndLaunchNonce(repo.ID, "feature", "head", "base", &intent, "nonce-1", generation, intentDigest, "", false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if run.LaunchNonce == nil || *run.LaunchNonce != "nonce-1" || run.LaunchValidationGeneration == nil || *run.LaunchValidationGeneration != generation || run.LaunchIntentDigest == nil || *run.LaunchIntentDigest != intentDigest {
 		t.Fatalf("launch binding = %#v", run)
 	}
-	if _, err := d.InsertRunWithIntentAndLaunchNonce(repo.ID, "feature", "head", "base", &intent, "nonce-1", generation, intentDigest, ""); err == nil {
+	if _, err := d.InsertRunWithIntentAndLaunchNonce(repo.ID, "feature", "head", "base", &intent, "nonce-1", generation, intentDigest, "", false, nil); err == nil {
 		t.Fatal("duplicate nonce insert succeeded")
 	}
 
-	conflicting, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-1", "head", "generation-002", intentDigest, "")
+	conflicting, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-1", "head", "generation-002", intentDigest, "", false)
 	if err != nil || claimed || conflicting == nil || conflicting.ID != run.ID {
 		t.Fatalf("conflicting generation claim = %#v, claimed=%v, err=%v", conflicting, claimed, err)
 	}
@@ -127,11 +489,11 @@ func TestLaunchNonceBindingClaimsOnceAndPreservesLegacyRows(t *testing.T) {
 	if stored.LaunchReceiptClaimedAt != nil {
 		t.Fatal("conflicting generation claim consumed created disposition")
 	}
-	first, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-1", "head", generation, intentDigest, "")
+	first, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-1", "head", generation, intentDigest, "", false)
 	if err != nil || !claimed || first.ID != run.ID {
 		t.Fatalf("first claim = %#v, claimed=%v, err=%v", first, claimed, err)
 	}
-	replay, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-1", "head", generation, intentDigest, "")
+	replay, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-1", "head", generation, intentDigest, "", false)
 	if err != nil || claimed || replay.ID != run.ID {
 		t.Fatalf("replay claim = %#v, claimed=%v, err=%v", replay, claimed, err)
 	}
@@ -147,12 +509,12 @@ func TestClaimLaunchReceiptRejectsMismatchedPRBaseBranch(t *testing.T) {
 	const generation = "generation-base-001"
 	const intentDigest = "base-intent-digest"
 	const prBaseBranch = "release/v1"
-	run, err := d.InsertRunWithIntentAndLaunchNonce(repo.ID, "feature", "head", "base", &intent, "nonce-base", generation, intentDigest, prBaseBranch)
+	run, err := d.InsertRunWithIntentAndLaunchNonce(repo.ID, "feature", "head", "base", &intent, "nonce-base", generation, intentDigest, prBaseBranch, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	conflicting, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-base", "head", generation, intentDigest, "other-target")
+	conflicting, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-base", "head", generation, intentDigest, "other-target", false)
 	if err != nil || claimed || conflicting == nil || conflicting.ID != run.ID {
 		t.Fatalf("conflicting base claim = %#v, claimed=%v, err=%v", conflicting, claimed, err)
 	}
@@ -164,16 +526,173 @@ func TestClaimLaunchReceiptRejectsMismatchedPRBaseBranch(t *testing.T) {
 		t.Fatal("conflicting base claim consumed created disposition")
 	}
 
-	first, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-base", "head", generation, intentDigest, " release/v1 ")
+	first, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-base", "head", generation, intentDigest, " release/v1 ", false)
 	if err != nil || !claimed || first.ID != run.ID {
 		t.Fatalf("matching base claim = %#v, claimed=%v, err=%v", first, claimed, err)
 	}
 	if first.PRBaseBranch == nil || *first.PRBaseBranch != prBaseBranch {
 		t.Fatalf("claimed PR base branch = %#v, want %q", first.PRBaseBranch, prBaseBranch)
 	}
-	replay, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-base", "head", generation, intentDigest, "")
+	replay, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-base", "head", generation, intentDigest, "", false)
 	if err != nil || claimed || replay == nil || replay.ID != run.ID {
 		t.Fatalf("omitted base replay = %#v, claimed=%v, err=%v", replay, claimed, err)
+	}
+}
+
+func TestOmitIntentRoundTripAndClaimMatching(t *testing.T) {
+	d := openTestDB(t)
+	repo, err := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := RunIntent{Summary: "exact persisted intent", Source: RunIntentSourceAgent, Score: 1}
+	const generation = "generation-omit-001"
+	const intentDigest = "omit-intent-digest"
+
+	// The omit decision is stamped on the row at creation and read back
+	// through every path (GetRun and receipt claims) so recovery and reruns
+	// inherit it instead of re-reading a since-changed config.
+	run, err := d.InsertRunWithIntentAndLaunchNonce(repo.ID, "feature", "head", "base", &intent, "nonce-omit", generation, intentDigest, "", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := d.GetRun(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stored.OmitIntent {
+		t.Fatal("omit_intent stamp lost on round trip")
+	}
+
+	// A claim requesting omission against a run that publishes is a genuine
+	// conflict and must not consume the created disposition.
+	publishing, err := d.InsertRunWithIntentAndLaunchNonce(repo.ID, "feature", "head", "base", &intent, "nonce-publish", generation, intentDigest, "", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflicting, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-publish", "head", generation, intentDigest, "", true)
+	if err != nil || claimed || conflicting == nil || conflicting.ID != publishing.ID || conflicting.OmitIntent {
+		t.Fatalf("conflicting omit claim = %#v, claimed=%v, err=%v", conflicting, claimed, err)
+	}
+	still, err := d.GetRun(publishing.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if still.LaunchReceiptClaimedAt != nil {
+		t.Fatal("conflicting omit claim consumed created disposition")
+	}
+
+	// A matching omit claim returns the run with the stamp intact.
+	claimedRun, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-omit", "head", generation, intentDigest, "", true)
+	if err != nil || !claimed || claimedRun == nil || claimedRun.ID != run.ID || !claimedRun.OmitIntent {
+		t.Fatalf("matching omit claim = %#v, claimed=%v, err=%v", claimedRun, claimed, err)
+	}
+
+	// The reverse is not a conflict: the stored value folds the operator's
+	// global tighten-only default in, so a claim without the flag can serve
+	// a run whose row omits publication.
+	folded, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-publish", "head", generation, intentDigest, "", false)
+	if err != nil || !claimed || folded == nil || folded.ID != publishing.ID {
+		t.Fatalf("folded-tolerance claim = %#v, claimed=%v, err=%v", folded, claimed, err)
+	}
+}
+
+func TestRunPRTextRoundTripAndClaimMatching(t *testing.T) {
+	d := openTestDB(t)
+	repo, err := d.InsertRepo("/home/user/project", "git@github.com:user/project.git", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := RunIntent{Summary: "exact persisted intent", Source: RunIntentSourceAgent, Score: 1}
+	const generation = "generation-pr-text-001"
+	const intentDigest = "pr-text-intent-digest"
+	text := RunPRText{Title: "Add widget", Body: "Our words.\n"}
+	run, err := d.InsertRunWithPRText(repo.ID, "feature", "head", "base", &intent, "nonce-pr-text", generation, intentDigest, "", false, nil, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := d.GetRun(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.PRTitle == nil || *stored.PRTitle != text.Title || stored.PRBody == nil || *stored.PRBody != text.Body {
+		t.Fatalf("stored PR text = %v / %v", stored.PRTitle, stored.PRBody)
+	}
+	if !stored.PRTitleFresh || !stored.PRBodyFresh {
+		t.Fatalf("stored PR text freshness = %v / %v", stored.PRTitleFresh, stored.PRBodyFresh)
+	}
+	plain, err := d.InsertRun(repo.ID, "other", "head", "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := d.GetRun(plain.ID); err != nil || got.PRTitle != nil || got.PRBody != nil || got.PRTextDigest() != "" {
+		t.Fatalf("run without supplied text = %#v, %v", got, err)
+	}
+
+	for _, mismatch := range []string{"", PRTextDigest(text.Title, "Other words.\n")} {
+		conflicting, claimed, err := d.ClaimLaunchReceiptWithPRText(repo.ID, "feature", "nonce-pr-text", "head", generation, intentDigest, "", false, mismatch)
+		if err != nil || claimed || conflicting == nil || conflicting.ID != run.ID {
+			t.Fatalf("mismatched PR text claim = %#v, claimed=%v, err=%v", conflicting, claimed, err)
+		}
+	}
+	if still, err := d.GetRun(run.ID); err != nil || still.LaunchReceiptClaimedAt != nil {
+		t.Fatalf("mismatched PR text claim consumed created disposition: %v", err)
+	}
+	first, claimed, err := d.ClaimLaunchReceiptWithPRText(repo.ID, "feature", "nonce-pr-text", "head", generation, intentDigest, "", false, PRTextDigest(text.Title, text.Body))
+	if err != nil || !claimed || first == nil || first.ID != run.ID {
+		t.Fatalf("matching PR text claim = %#v, claimed=%v, err=%v", first, claimed, err)
+	}
+
+	// Mismatched claimers already polling when the row is inserted must not
+	// consume `created` for the caller whose text matches.
+	const racers = 8
+	mismatch := PRTextDigest(text.Title, "Other words.\n")
+	start := make(chan struct{})
+	errs := make(chan error, racers)
+	for range racers {
+		go func() {
+			<-start
+			for {
+				got, claimed, err := d.ClaimLaunchReceiptWithPRText(repo.ID, "feature", "nonce-pr-text-race", "head", generation, intentDigest, "", false, mismatch)
+				if err != nil || claimed {
+					if err == nil {
+						err = errors.New("mismatched racing claim consumed created")
+					}
+					errs <- err
+					return
+				}
+				if got != nil {
+					errs <- nil
+					return
+				}
+			}
+		}()
+	}
+	close(start)
+	raced, err := d.InsertRunWithPRText(repo.ID, "feature", "head", "base", &intent, "nonce-pr-text-race", generation, intentDigest, "", false, nil, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range racers {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if still, err := d.GetRun(raced.ID); err != nil || still.LaunchReceiptClaimedAt != nil {
+		t.Fatalf("racing mismatched claim consumed created disposition: %v", err)
+	}
+	won, claimed, err := d.ClaimLaunchReceiptWithPRText(repo.ID, "feature", "nonce-pr-text-race", "head", generation, intentDigest, "", false, PRTextDigest(text.Title, text.Body))
+	if err != nil || !claimed || won == nil || won.ID != raced.ID {
+		t.Fatalf("matching claim after race = %#v, claimed=%v, err=%v", won, claimed, err)
+	}
+}
+
+func TestPRTextDigestSeparatesTitleFromBody(t *testing.T) {
+	if PRTextDigest("", "") != "" {
+		t.Fatal("no supplied text must have no digest")
+	}
+	if PRTextDigest("a\n1:b", "") == PRTextDigest("a", "b") || PRTextDigest("ab", "") == PRTextDigest("a", "b") {
+		t.Fatal("different title/body splits share a digest")
 	}
 }
 
@@ -186,7 +705,7 @@ func TestClaimLaunchReceiptAtomicallyReturnsCreatedOnce(t *testing.T) {
 	intent := RunIntent{Summary: "exact persisted intent", Source: RunIntentSourceAgent, Score: 1}
 	const generation = "generation-race-001"
 	const intentDigest = "race-intent-digest"
-	run, err := d.InsertRunWithIntentAndLaunchNonce(repo.ID, "feature", "head", "base", &intent, "nonce-race", generation, intentDigest, "")
+	run, err := d.InsertRunWithIntentAndLaunchNonce(repo.ID, "feature", "head", "base", &intent, "nonce-race", generation, intentDigest, "", false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +721,7 @@ func TestClaimLaunchReceiptAtomicallyReturnsCreatedOnce(t *testing.T) {
 	for range callers {
 		go func() {
 			<-start
-			claimedRun, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-race", "head", generation, intentDigest, "")
+			claimedRun, claimed, err := d.ClaimLaunchReceipt(repo.ID, "feature", "nonce-race", "head", generation, intentDigest, "", false)
 			runID := ""
 			if claimedRun != nil {
 				runID = claimedRun.ID
@@ -364,6 +883,9 @@ func TestRecoverStaleRunsMarksCIMonitorInterrupted(t *testing.T) {
 	if err := d.StartStep(ciStep.ID); err != nil {
 		t.Fatalf("start ci step: %v", err)
 	}
+	if err := d.SetRunPushActive(run.ID, true); err != nil {
+		t.Fatal(err)
+	}
 
 	count, err := d.RecoverStaleRuns("daemon crashed")
 	if err != nil {
@@ -379,6 +901,9 @@ func TestRecoverStaleRunsMarksCIMonitorInterrupted(t *testing.T) {
 	}
 	if got.Status != types.RunCIMonitorInterrupted {
 		t.Fatalf("run status = %q, want %q", got.Status, types.RunCIMonitorInterrupted)
+	}
+	if got.PushActive {
+		t.Fatal("interrupted CI monitor still owns a push")
 	}
 	if got.Error == nil || *got.Error != types.RunCIMonitorInterruptedReason {
 		t.Fatalf("run error = %v, want ci monitor interrupted message", got.Error)
@@ -751,6 +1276,76 @@ func TestVerifyTerminalRunHeadRewriteUsesRecordedReviewCAS(t *testing.T) {
 	got, err = d.GetRun(run.ID)
 	if err != nil || got.HeadSHA != "live" || got.TerminalHeadVerifiedAt == nil {
 		t.Fatalf("successful CAS did not verify live head = %#v, %v", got, err)
+	}
+}
+
+func TestVerifyTerminalRunRecordedHeadIsACompareAndSwap(t *testing.T) {
+	d := openTestDB(t)
+	repo, err := d.InsertRepo("/tmp/terminal-recorded-cas", "https://example.com/terminal-recorded-cas", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := d.InsertRun(repo.ID, "feature", "submitted", "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateRunHeadSHA(run.ID, "recorded"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateRunReviewApprovedHeadSHA(run.ID, "reviewed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateRunStatus(run.ID, types.RunFailed); err != nil {
+		t.Fatal(err)
+	}
+	for name, args := range map[string][3]any{
+		"status":    {types.RunCancelled, "recorded", "reviewed"},
+		"head":      {types.RunFailed, "other", "reviewed"},
+		"authority": {types.RunFailed, "recorded", "other"},
+	} {
+		if updated, err := d.VerifyTerminalRunRecordedHead(run.ID, args[0].(types.RunStatus), args[1].(string), args[2].(string)); err != nil || updated {
+			t.Fatalf("%s mismatch CAS = %t, %v", name, updated, err)
+		}
+	}
+	got, err := d.GetRun(run.ID)
+	if err != nil || got.HeadSHA != "recorded" || got.TerminalHeadVerifiedAt != nil {
+		t.Fatalf("failed CAS changed run = %#v, %v", got, err)
+	}
+	if updated, err := d.VerifyTerminalRunRecordedHead(run.ID, types.RunFailed, "recorded", "reviewed"); err != nil || !updated {
+		t.Fatalf("matching CAS = %t, %v", updated, err)
+	}
+	got, err = d.GetRun(run.ID)
+	if err != nil || got.HeadSHA != "recorded" || got.TerminalHeadVerifiedAt == nil || got.Status != types.RunFailed {
+		t.Fatalf("successful CAS did not verify the recorded head in place = %#v, %v", got, err)
+	}
+	if updated, err := d.VerifyTerminalRunRecordedHead(run.ID, types.RunFailed, "recorded", "reviewed"); err != nil || updated {
+		t.Fatalf("already-verified CAS = %t, %v", updated, err)
+	}
+
+	// A run whose custody was already returned is never re-stamped, even when
+	// every other predicate matches.
+	returned, err := d.InsertRun(repo.ID, "feature-returned", "submitted", "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateRunHeadSHA(returned.ID, "recorded"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateRunReviewApprovedHeadSHA(returned.ID, "reviewed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateRunStatus(returned.ID, types.RunFailed); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetRunCustodyReturned(returned.ID); err != nil {
+		t.Fatal(err)
+	}
+	if updated, err := d.VerifyTerminalRunRecordedHead(returned.ID, types.RunFailed, "recorded", "reviewed"); err != nil || updated {
+		t.Fatalf("custody-returned CAS = %t, %v", updated, err)
+	}
+	got, err = d.GetRun(returned.ID)
+	if err != nil || got.TerminalHeadVerifiedAt != nil || got.CustodyReturnedAt == nil {
+		t.Fatalf("custody-returned CAS changed run = %#v, %v", got, err)
 	}
 }
 
@@ -1343,5 +1938,201 @@ func TestGetRunGatesForUnknownRun(t *testing.T) {
 	}
 	if pinned != "" {
 		t.Errorf("gates for unknown run = %q, want empty", pinned)
+	}
+}
+
+func TestRebindRunPushedHeadAppliesOnlyToTheVerifiedBinding(t *testing.T) {
+	d := openTestDB(t)
+	repo, _ := d.InsertRepo("/tmp/repo-rebind", "https://example.com/repo.git", "main")
+	run, err := d.InsertRun(repo.ID, "feature", "submitted", "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateRunPublication(run.ID, PushBinding{HeadSHA: "pushed", TargetKind: "upstream", TargetFingerprint: "digest", Ref: "refs/heads/feature"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateRunStatus(run.ID, types.RunCompleted); err != nil {
+		t.Fatal(err)
+	}
+	prState := "none"
+	openPRState := "open"
+	verified := PushRebind{
+		Status: types.RunCompleted, ExpectedPushed: "pushed", ExpectedGeneration: 1, ExpectedHead: "pushed",
+		PRState: &prState, UpstreamURL: "https://example.com/repo.git", TargetKind: "upstream", TargetFingerprint: "digest", Ref: "refs/heads/feature", Head: "live",
+	}
+
+	for name, mutate := range map[string]func(*PushRebind){
+		"stale pushed head": func(r *PushRebind) { r.ExpectedPushed = "other" },
+		"stale generation":  func(r *PushRebind) { r.ExpectedGeneration = 2 },
+		"changed status":    func(r *PushRebind) { r.Status = types.RunFailed },
+		"changed target":    func(r *PushRebind) { r.TargetFingerprint = "other-digest" },
+		"changed kind":      func(r *PushRebind) { r.TargetKind = "fork" },
+		"changed repo url":  func(r *PushRebind) { r.ForkURL = "https://example.com/fork.git" },
+		"changed run head":  func(r *PushRebind) { r.ExpectedHead = "submitted" },
+		"custody mismatch":  func(r *PushRebind) { r.CustodyReturned = true },
+		"changed PR state":  func(r *PushRebind) { r.PRState = &openPRState },
+	} {
+		attempt := verified
+		mutate(&attempt)
+		applied, err := d.RebindRunPushedHead(run.ID, attempt)
+		if err != nil || applied {
+			t.Fatalf("%s: applied = %v, err = %v", name, applied, err)
+		}
+	}
+	for _, prState := range []string{"merged", "closed"} {
+		if _, err := d.sql.Exec(`UPDATE runs SET pr_state = ? WHERE id = ?`, prState, run.ID); err != nil {
+			t.Fatal(err)
+		}
+		if applied, err := d.RebindRunPushedHead(run.ID, verified); err != nil || applied {
+			t.Fatalf("retired %s PR: applied = %v, err = %v", prState, applied, err)
+		}
+	}
+	if _, err := d.sql.Exec(`UPDATE runs SET pr_state = 'open' WHERE id = ?`, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if applied, err := d.RebindRunPushedHead(run.ID, verified); err != nil || applied {
+		t.Fatalf("PR changed from none to open: applied = %v, err = %v", applied, err)
+	}
+	verified.PRState = &openPRState
+	got, _ := d.GetRun(run.ID)
+	if got.HeadSHA != "pushed" || *got.LastPushedSHA != "pushed" || *got.PushGeneration != 1 {
+		t.Fatalf("refused rebind changed run: head %s pushed %s generation %d", got.HeadSHA, *got.LastPushedSHA, *got.PushGeneration)
+	}
+
+	applied, err := d.RebindRunPushedHead(run.ID, verified)
+	if err != nil || !applied {
+		t.Fatalf("verified rebind: applied = %v, err = %v", applied, err)
+	}
+	got, _ = d.GetRun(run.ID)
+	if got.HeadSHA != "live" || *got.LastPushedSHA != "live" || *got.PushGeneration != 2 {
+		t.Fatalf("rebind result: head %s pushed %s generation %d", got.HeadSHA, *got.LastPushedSHA, *got.PushGeneration)
+	}
+}
+
+func TestRecoverStaleRunsCompletedCI(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    types.RunStatus
+		ready     bool
+		completed bool
+		preserved bool
+		unmarked  bool
+		want      types.RunStatus
+	}{
+		{"committed verdict", types.RunRunning, true, true, false, false, types.RunChecksPassed},
+		{"pending run", types.RunPending, true, true, false, false, types.RunChecksPassed},
+		{"default mode ready without release marker", types.RunRunning, true, true, false, true, types.RunFailed},
+		{"no readiness", types.RunRunning, false, true, false, false, types.RunFailed},
+		{"live monitor", types.RunRunning, true, false, false, false, types.RunCIMonitorInterrupted},
+		{"cancelled", types.RunCancelled, true, true, false, false, types.RunCancelled},
+		{"failed", types.RunFailed, true, true, false, false, types.RunFailed},
+		{"preserved", types.RunRunning, true, true, true, false, types.RunRunning},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := openTestDB(t)
+			repo, err := d.InsertRepo("/project", "https://github.com/test/repo", "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, err := d.InsertRun(repo.ID, "feature", "abc", "def")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, err := range []error{d.UpdateRunStatus(run.ID, tc.status), d.UpdateRunPRState(run.ID, "open"), d.UpdateRunPRURL(run.ID, "https://github.com/test/repo/pull/1")} {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			ci, err := d.InsertStepResult(run.ID, types.StepCI)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.StartStep(ci.ID); err != nil {
+				t.Fatal(err)
+			}
+			if tc.unmarked {
+				if err := d.SetRunCIReady(run.ID, true); err != nil {
+					t.Fatal(err)
+				}
+				if err := d.CompleteStepWithStatus(ci.ID, types.StepStatusCompleted, 0, 1234, "ci.log"); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.ready {
+				if err := d.CompleteCIStep(ci.ID, run.ID, false, 0, 1234, "ci.log"); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.completed {
+				if err := d.CompleteStepWithStatus(ci.ID, types.StepStatusCompleted, 0, 1234, "ci.log"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.completed {
+				if err := d.StartStep(ci.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := d.GetStepResult(ci.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			preserved := map[string]struct{}{}
+			if tc.preserved {
+				preserved[run.ID] = struct{}{}
+			}
+			for attempt := 0; attempt < 2; attempt++ {
+				if _, err := d.RecoverStaleRunsExcept("daemon crashed", preserved); err != nil {
+					t.Fatal(err)
+				}
+				got, err := d.GetRun(run.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got.Status != tc.want {
+					t.Fatalf("status = %s, want %s", got.Status, tc.want)
+				}
+				if tc.want == types.RunChecksPassed && got.Error != nil {
+					t.Fatalf("successful run error = %v", got.Error)
+				}
+				if tc.completed {
+					after, err := d.GetStepResult(ci.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if after.Status != types.StepStatusCompleted || after.DurationMS == nil || *after.DurationMS != 1234 || after.CompletedAt == nil || *after.CompletedAt != *before.CompletedAt {
+						t.Fatalf("recovery changed completed CI timing or status: %+v", after)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestVerifyTerminalRunUnmovedSubmittedHeadIsACompareAndSwap(t *testing.T) {
+	t.Parallel()
+	d := openTestDB(t)
+	repo, err := d.InsertRepo("/tmp/unmoved", "https://example.com/r.git", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := d.InsertRun(repo.ID, "feature/x", "submitted", "base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateRunStatus(run.ID, types.RunFailed); err != nil {
+		t.Fatal(err)
+	}
+	for name, args := range map[string][2]any{
+		"status": {types.RunCancelled, "submitted"},
+		"head":   {types.RunFailed, "other"},
+	} {
+		if updated, err := d.VerifyTerminalRunUnmovedSubmittedHead(run.ID, args[0].(types.RunStatus), args[1].(string)); err != nil || updated {
+			t.Fatalf("%s mismatch CAS = %t, %v", name, updated, err)
+		}
+	}
+	if err := d.UpdateRunReviewApprovedHeadSHA(run.ID, "submitted"); err != nil {
+		t.Fatal(err)
+	}
+	if updated, err := d.VerifyTerminalRunUnmovedSubmittedHead(run.ID, types.RunFailed, "submitted"); err != nil || updated {
+		t.Fatalf("run with review authority CAS = %t, %v", updated, err)
 	}
 }

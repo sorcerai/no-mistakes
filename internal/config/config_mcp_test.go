@@ -48,7 +48,11 @@ func TestRepoConfigCannotCarryMCPSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if !reflect.DeepEqual(cfg, &RepoConfig{}) {
+	empty, err := LoadRepoFromBytes([]byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg, empty) {
 		t.Fatalf("an mcp block reached the repository configuration: %#v", cfg)
 	}
 }

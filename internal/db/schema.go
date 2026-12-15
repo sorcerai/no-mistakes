@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS runs (
     head_sha                TEXT NOT NULL,
     base_sha                TEXT NOT NULL,
     worktree_dir            TEXT,
+    evidence_dir            TEXT,
+	transcript_homes        TEXT,
     submitted_head_sha      TEXT,
     no_mistakes_version     TEXT,
     no_mistakes_build_sha   TEXT,
@@ -27,6 +29,7 @@ CREATE TABLE IF NOT EXISTS runs (
     pr_state_observed_at    INTEGER,
     ci_ready_at             INTEGER,
     ci_ready_no_ci          INTEGER NOT NULL DEFAULT 0,
+    ci_released_at          INTEGER,
     last_pushed_sha         TEXT,
     push_target_kind        TEXT,
     push_target_fingerprint TEXT,
@@ -44,9 +47,18 @@ CREATE TABLE IF NOT EXISTS runs (
     launch_intent_digest TEXT,
     launch_receipt_claimed_at INTEGER,
     pr_base_branch       TEXT,
+    omit_intent          INTEGER NOT NULL DEFAULT 0,
     pi_profile           TEXT,
+	 reviewer_profile     TEXT,
+    verification_plan    TEXT,
+    caller_restrictions  TEXT,
     created_at           INTEGER NOT NULL,
     updated_at           INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS run_commit_identities (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    identity_json TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS step_results (
@@ -67,8 +79,10 @@ CREATE TABLE IF NOT EXISTS step_results (
     last_activity    TEXT,
     agent_pid        INTEGER,
     auto_fix_limit              INTEGER,
+    review_max_fix_rounds        INTEGER,
     ci_fix_attempts             INTEGER NOT NULL DEFAULT 0,
-    override_reason             TEXT
+    override_reason             TEXT,
+    response_origin             TEXT NOT NULL DEFAULT 'unknown'
 );
 
 CREATE TABLE IF NOT EXISTS step_rounds (
@@ -85,6 +99,7 @@ CREATE TABLE IF NOT EXISTS step_rounds (
     user_findings_json   TEXT,
     selected_finding_ids TEXT,
     selection_source     TEXT,
+    response_origin      TEXT NOT NULL DEFAULT 'unknown',
     fix_summary          TEXT,
     repair_published     INTEGER NOT NULL DEFAULT 0,
     duration_ms          INTEGER NOT NULL,
@@ -100,6 +115,7 @@ CREATE TABLE IF NOT EXISTS agent_invocations (
     agent                 TEXT NOT NULL,
     model                 TEXT,
     model_provider        TEXT,
+    configured_model      TEXT,
     session_mode          TEXT NOT NULL,
     session_key           TEXT,
     fallback_reason       TEXT,
@@ -178,12 +194,53 @@ CREATE TABLE IF NOT EXISTS run_media_attachments (
     PRIMARY KEY (run_id, path)
 );
 
+-- GitLab project uploads already sent for an evidence file's contents.
+-- Keyed by project and digest, not by run, so a later PR rewrite of the same
+-- bytes reuses the markdown instead of posting another upload.
+CREATE TABLE IF NOT EXISTS gitlab_evidence_uploads (
+    project_path TEXT NOT NULL,
+    digest       TEXT NOT NULL,
+    markdown     TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    PRIMARY KEY (project_path, digest)
+);
+
 CREATE TABLE IF NOT EXISTS intent_cache (
     cache_key   TEXT PRIMARY KEY,
     summary     TEXT NOT NULL,
     agent_name  TEXT NOT NULL,
     session_id  TEXT NOT NULL,
     created_at  INTEGER NOT NULL
+);
+
+-- Answers a human gave to a review turn's questions, keyed by branch so the
+-- next COLD reviewer - in this run or any later one - reads what is already
+-- settled. A mid-turn answer is not a gate response, so it cannot ride the
+-- step_rounds decision channel; nothing deletes these rows, for the same
+-- reason nothing deletes a branch decision. PRIMARY KEY per
+-- branch+question+run+ask: a correction to the SAME ask replaces its earlier
+-- answer, two runs that both happen to use the question id "q1" - ids are
+-- chosen by the agent and unique only by accident - keep their own rows
+-- instead of one overwriting the other's settled decision, and a re-ask of an
+-- id WITHIN one run (a cold rereview in a fix round is shown only the
+-- still-open questions, so it starts numbering at q1 again) records its own
+-- decision instead of overwriting the earlier ask's.
+CREATE TABLE IF NOT EXISTS review_questions (
+    repo_id      TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    branch       TEXT NOT NULL,
+    question_id  TEXT NOT NULL,
+    run_id       TEXT NOT NULL,
+    ask_ordinal  INTEGER NOT NULL,
+    question     TEXT NOT NULL,
+    options_json TEXT,
+    file         TEXT,
+    line         INTEGER,
+    answer       TEXT NOT NULL,
+    answered_by  TEXT,
+    answered_at  TEXT,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (repo_id, branch, question_id, run_id, ask_ordinal)
 );
 
 -- Per-branch range of pipeline-authored commits whose re-review did not
@@ -199,13 +256,38 @@ CREATE TABLE IF NOT EXISTS uncertified_pipeline_ranges (
     created_at    INTEGER NOT NULL,
     PRIMARY KEY (repo_id, branch)
 );
+
+-- One row per run that continues a failed run from its failed step (axi
+-- retry): the audit trail from the original failure to the continuation,
+-- whose own status is the outcome. source_run_id is UNIQUE because a failed
+-- run is continued at most once; it is not a foreign key, so the trail
+-- survives the source run's deletion.
+CREATE TABLE IF NOT EXISTS run_retries (
+    run_id              TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    source_run_id       TEXT NOT NULL UNIQUE,
+    step_name           TEXT NOT NULL,
+    source_round        INTEGER NOT NULL,
+    source_error        TEXT NOT NULL,
+    checkpoint_head_sha TEXT NOT NULL,
+    created_at          INTEGER NOT NULL
+);
 `
 
 // migrationStatements hold additive schema changes applied to databases that
 // were created before the referenced columns existed. Each statement must be
 // idempotent via its error being tolerated when the column already exists.
 var migrationStatements = []string{
+	`ALTER TABLE runs ADD COLUMN caller_restrictions TEXT`,
+	`CREATE TRIGGER IF NOT EXISTS runs_caller_restrictions_immutable BEFORE UPDATE OF caller_restrictions ON runs WHEN NEW.caller_restrictions IS NOT OLD.caller_restrictions BEGIN SELECT RAISE(ABORT, 'run caller restrictions are immutable'); END`,
+	`ALTER TABLE runs ADD COLUMN verification_plan TEXT`,
+	`CREATE TRIGGER IF NOT EXISTS runs_verification_plan_immutable BEFORE UPDATE OF verification_plan ON runs WHEN NEW.verification_plan IS NOT OLD.verification_plan BEGIN SELECT RAISE(ABORT, 'run verification plan is immutable'); END`,
 	`ALTER TABLE runs ADD COLUMN pi_profile TEXT`,
+	`ALTER TABLE runs ADD COLUMN reviewer_profile TEXT`,
+	`CREATE TRIGGER IF NOT EXISTS runs_reviewer_profile_immutable BEFORE UPDATE OF reviewer_profile ON runs WHEN NEW.reviewer_profile IS NOT OLD.reviewer_profile BEGIN SELECT RAISE(ABORT, 'run reviewer profile is immutable'); END`,
+	// quota_routing records one run's quota-aware agent ordering (the
+	// quotarouting.Record JSON). Unlike pi_profile it is intentionally
+	// mutable: a mid-run quota switch appends to the record's switch list.
+	`ALTER TABLE runs ADD COLUMN quota_routing TEXT`,
 	`CREATE TRIGGER IF NOT EXISTS runs_pi_profile_immutable BEFORE UPDATE OF pi_profile ON runs WHEN NEW.pi_profile IS NOT OLD.pi_profile BEGIN SELECT RAISE(ABORT, 'run Pi profile is immutable'); END`,
 	`ALTER TABLE repos ADD COLUMN fork_url TEXT`,
 	`ALTER TABLE step_rounds ADD COLUMN selected_finding_ids TEXT`,
@@ -224,6 +306,11 @@ var migrationStatements = []string{
 	`ALTER TABLE runs ADD COLUMN intent_source TEXT`,
 	`ALTER TABLE runs ADD COLUMN intent_session_id TEXT`,
 	`ALTER TABLE runs ADD COLUMN intent_score REAL`,
+	// Immutable admission policy snapshot: inferred intent may be extracted
+	// after launch or after recovery, so it must use the policy admitted before
+	// this run superseded any earlier one.
+	`ALTER TABLE runs ADD COLUMN intent_check_json TEXT`,
+	`CREATE TRIGGER IF NOT EXISTS runs_intent_check_immutable BEFORE UPDATE OF intent_check_json ON runs WHEN OLD.intent_check_json IS NOT NULL AND NEW.intent_check_json IS NOT OLD.intent_check_json BEGIN SELECT RAISE(ABORT, 'run intent check is immutable'); END`,
 	`ALTER TABLE runs ADD COLUMN awaiting_agent_since INTEGER`,
 	`ALTER TABLE runs ADD COLUMN parked_ms INTEGER`,
 	// The CI step's per-check rerun budget. It is durable because a run
@@ -245,6 +332,7 @@ var migrationStatements = []string{
 	// since this column shipped with the setting that moves it
 	// (worktrees.RecordedDir).
 	`ALTER TABLE runs ADD COLUMN worktree_dir TEXT`,
+	`ALTER TABLE runs ADD COLUMN evidence_dir TEXT`,
 	// Build identity is nullable for historical records. New runs record the
 	// version and embedded build SHA used by the running binary.
 	`ALTER TABLE runs ADD COLUMN no_mistakes_version TEXT`,
@@ -264,6 +352,10 @@ var migrationStatements = []string{
 	`ALTER TABLE runs ADD COLUMN pr_state_observed_at INTEGER`,
 	`ALTER TABLE runs ADD COLUMN ci_ready_at INTEGER`,
 	`ALTER TABLE runs ADD COLUMN ci_ready_no_ci INTEGER NOT NULL DEFAULT 0`,
+	// The CI step's opt-in release verdict (ci.release_after_checks_pass). NULL
+	// means the step never released the run there, so its terminal status can
+	// never claim checks_passed for a run that merely monitored the PR.
+	`ALTER TABLE runs ADD COLUMN ci_released_at INTEGER`,
 	// Custody return is nullable: NULL means the pipeline still owns any
 	// unpublished head this run produced; a timestamp means an explicit
 	// guarded recovery ended that ownership (internal/branchsync).
@@ -281,6 +373,14 @@ var migrationStatements = []string{
 	// --base-branch). Nullable: absent means fall back to repo config and the
 	// forge default branch.
 	`ALTER TABLE runs ADD COLUMN pr_base_branch TEXT`,
+	// The caller-side, tighten-only decision to keep the generated Intent
+	// section out of the PR body (axi run --no-publish-intent, or
+	// intent.publish_intent: false in global config). Resolved once at run
+	// start and stamped here so recovery and reruns inherit it instead of
+	// re-reading a since-changed global config. It can only reduce
+	// publication; the repository's trusted pr.publish_intent still wins
+	// independently at render time.
+	`ALTER TABLE runs ADD COLUMN omit_intent INTEGER NOT NULL DEFAULT 0`,
 	// The start of the currently displayed execution/fix round is separate
 	// from started_at, which remains the whole-step clock.
 	`ALTER TABLE step_results ADD COLUMN round_started_at INTEGER`,
@@ -308,6 +408,7 @@ var migrationStatements = []string{
 	// Session-fidelity telemetry columns (all nullable so pre-existing rows read
 	// back as unknown, never a fabricated zero).
 	`ALTER TABLE agent_invocations ADD COLUMN model_provider TEXT`,
+	`ALTER TABLE agent_invocations ADD COLUMN configured_model TEXT`,
 	`ALTER TABLE agent_invocations ADD COLUMN fallback_reason TEXT`,
 	`ALTER TABLE agent_invocations ADD COLUMN subprocess_wait_ms INTEGER`,
 	`ALTER TABLE agent_invocations ADD COLUMN fresh_input_tokens INTEGER`,
@@ -327,4 +428,64 @@ var migrationStatements = []string{
 	`ALTER TABLE agent_invocations ADD COLUMN workload_lines INTEGER`,
 	`ALTER TABLE agent_invocations ADD COLUMN finding_count INTEGER`,
 	`ALTER TABLE step_results ADD COLUMN approval_reason TEXT`,
+	// Explicit axi run --closes references for the PR body Issues section (nullable;
+	// NULL means none).
+	`ALTER TABLE runs ADD COLUMN closing_issue_refs TEXT`,
+	// Set once, atomically with the read that resolves the closing issue references into
+	// the PR body. NULL means no PR body has sampled the closing issue references yet, so
+	// a late --closes can still reach the Issues section; non-NULL closes that window
+	// (see UpdateRunClosingIssueRefs / ClaimClosingIssueRefsForPRBody).
+	`ALTER TABLE runs ADD COLUMN closing_issue_refs_locked_at INTEGER`,
+	// Set with a CI repair's carried review approval and cleared by the next
+	// publication (UpdateRunHeadSHAWithCarriedReview / UpdateRunPublication).
+	`ALTER TABLE runs ADD COLUMN ci_test_restart_pending INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE step_results ADD COLUMN response_origin TEXT NOT NULL DEFAULT 'unknown'`,
+	`ALTER TABLE step_rounds ADD COLUMN response_origin TEXT NOT NULL DEFAULT 'unknown'`,
+	// Why a failed step failed, when the executor could tell. NULL means no
+	// recorded cause, which is every historical row and every failure that is
+	// not an agent invocation's own error; only a recorded cause makes a
+	// failed run eligible for axi retry.
+	`ALTER TABLE step_results ADD COLUMN failure_cause TEXT`,
+	// The source run's step row a retried run carried instead of executing.
+	// The carried row has no rounds of its own; readers that render what the
+	// step did follow this to the source row's rounds.
+	`ALTER TABLE step_results ADD COLUMN carried_from TEXT`,
+	// Pin the opt-in total Review fix budget across recovery and restarts.
+	// NULL identifies a step started before this policy existed (unbounded).
+	`ALTER TABLE step_results ADD COLUMN review_max_fix_rounds INTEGER`,
+	// Caller-supplied PR title and description (axi run --pr-title /
+	// --pr-body-file). Written once, with the row, and NULL when not
+	// supplied; creation may use inherited values, while existing-PR updates
+	// require the separately recorded fresh flags.
+	`ALTER TABLE runs ADD COLUMN pr_title TEXT`,
+	`ALTER TABLE runs ADD COLUMN pr_body TEXT`,
+	// Run-history lookup indexes. Without them every run snapshot scans the
+	// whole step_results and step_rounds history once per step, and the branch
+	// joins (previous review, branch decisions) start from a full child-table
+	// walk. On the daemon's single connection that cost grows with history and
+	// queues every other request behind it. Column order follows the readers'
+	// WHERE and ORDER BY (GetStepsByRun with its id tie-break, GetRoundsByStep,
+	// and the repo/branch and status run lookups), so the step and round
+	// lookups need no temporary sort. TestHistoryLookupsUseHistoryIndexes
+	// plans the real queries against these. The four run in one transaction so
+	// a fresh database pays one commit for them instead of four.
+	`BEGIN;
+CREATE INDEX IF NOT EXISTS idx_step_results_run_order_id ON step_results (run_id, step_order, id);
+CREATE INDEX IF NOT EXISTS idx_step_rounds_step_round ON step_rounds (step_result_id, round);
+CREATE INDEX IF NOT EXISTS idx_runs_repo_branch_created_id ON runs (repo_id, branch, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_status_created_id ON runs (status, created_at DESC, id DESC);
+COMMIT;`,
+	// Caller transcript roots are immutable launch context. Historical runs
+	// retain NULL and the pre-existing default discovery paths.
+	`ALTER TABLE runs ADD COLUMN transcript_homes TEXT`,
+	// Distinguish explicit flags on this run from text inherited by rerun/retry.
+	// Old rows default false, preserving their existing-PR behavior.
+	`ALTER TABLE runs ADD COLUMN pr_title_fresh BOOLEAN NOT NULL DEFAULT 0`,
+	`ALTER TABLE runs ADD COLUMN pr_body_fresh BOOLEAN NOT NULL DEFAULT 0`,
+	// Set once this run's fresh supplied PR text has been published, so a CI
+	// repair restart or recovery re-running the PR step treats it as inherited
+	// and never reverts later edits on the live PR.
+	`ALTER TABLE runs ADD COLUMN pr_text_applied_at INTEGER`,
+	`ALTER TABLE runs ADD COLUMN integration_destination TEXT`,
+	`ALTER TABLE step_results ADD COLUMN validation_stamp TEXT`,
 }

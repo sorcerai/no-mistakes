@@ -3,6 +3,7 @@ package gate
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -17,10 +18,22 @@ type StaleBranchReconciliation struct {
 	ArchivedTag  string
 }
 
+// ReconciliationUpstream binds the upstream URL and integration branch selected
+// by the caller. An empty field gives no base-deletion credit.
+type ReconciliationUpstream struct {
+	URL        string
+	BaseBranch string
+}
+
+// ReconciliationUpstreamResolver supplies one caller-owned upstream identity.
+// Planning invokes it once, only if the deletion-aware proof is needed.
+type ReconciliationUpstreamResolver func() ReconciliationUpstream
+
 // StaleBranchPlan is the verdict of a non-mutating stale-branch inspection.
-// Planning checks containment or the exact submitted-head policy exception
-// without touching any ref, so a caller can decide before it publishes anything;
-// applying the plan is the only step that archives and removes the branch.
+// Planning checks containment, recovery-anchor preservation, or the exact
+// run-owned-head policy exception without touching any ref, so a caller can
+// decide before it publishes anything; applying the plan is the only step that
+// archives and removes the branch.
 type StaleBranchPlan struct {
 	PreserveDescendantOf string
 	Reconcile            bool
@@ -28,14 +41,17 @@ type StaleBranchPlan struct {
 	BranchRef            string
 	PreviousHead         string
 	ArchiveTag           string
+	// PreservedByRecovery names the recovery anchor that keeps each
+	// private-only commit reachable for commits this plan excluded from the
+	// at-risk set on that basis. Keyed by full commit ID. Empty when no commit
+	// needed the recovery-anchor credit.
+	PreservedByRecovery map[string]string
 }
 
 // ReconcileStaleBranch plans and immediately applies stale private gate branch
-// reconciliation. It removes the branch only after Git proves the live head
-// contains all of its content, or under the exact submitted-head exception
-// described in docs/src/content/docs/concepts/gate-model.md.
-func ReconcileStaleBranch(ctx context.Context, gateDir, workDir, branch, liveHead, runOwnedHead string) (StaleBranchReconciliation, error) {
-	plan, err := PlanStaleBranchReconciliation(ctx, gateDir, workDir, branch, liveHead, runOwnedHead)
+// reconciliation. See PlanStaleBranchReconciliation for preservation requirements.
+func ReconcileStaleBranch(ctx context.Context, gateDir, workDir, branch, liveHead, runOwnedHead string, resolveUpstream ReconciliationUpstreamResolver) (StaleBranchReconciliation, error) {
+	plan, err := PlanStaleBranchReconciliation(ctx, gateDir, workDir, branch, liveHead, runOwnedHead, resolveUpstream)
 	if err != nil || !plan.Reconcile {
 		return StaleBranchReconciliation{}, err
 	}
@@ -44,27 +60,36 @@ func ReconcileStaleBranch(ctx context.Context, gateDir, workDir, branch, liveHea
 
 // PlanStaleBranchReconciliation inspects a private gate branch and reports
 // whether it must be archived and removed before the live head can enter
-// through an ordinary push. It mutates no ref: outside the submitted-head
-// exception, an unproven private head is refused before publication.
+// through an ordinary push. It mutates no ref: outside the run-owned-head
+// exception, a private head carrying a private-only commit that is neither
+// proven to survive nor preserved by a recovery anchor is refused before
+// publication.
 //
-// Rewritten histories require both stable per-file patch identities and final
-// tree survival. runOwnedHead is a policy exception, not containment evidence:
-// publication callers must supply only Run.SubmittedHeadSHA, and fresh
-// submissions must leave it empty. The contract and rationale are owned by
+// runOwnedHead is a policy exception, not containment evidence:
+// fresh submissions must leave it empty, and pipeline publication goes through
+// PlanMirrorPublicationReconciliation instead. The preservation contract,
+// including selected-base deletions, is owned by
 // docs/src/content/docs/concepts/gate-model.md (Private mirror reconciliation).
-func PlanStaleBranchReconciliation(ctx context.Context, gateDir, workDir, branch, liveHead, runOwnedHead string) (StaleBranchPlan, error) {
-	return planStaleBranchReconciliation(ctx, gateDir, workDir, branch, liveHead, runOwnedHead, false)
+func PlanStaleBranchReconciliation(ctx context.Context, gateDir, workDir, branch, liveHead, runOwnedHead string, resolveUpstream ReconciliationUpstreamResolver) (StaleBranchPlan, error) {
+	return planStaleBranchReconciliation(ctx, gateDir, workDir, branch, liveHead, resolveUpstream, false, runOwnedHead)
 }
 
-func PlanMirrorPublicationReconciliation(ctx context.Context, gateDir, workDir, branch, liveHead, runOwnedHead string) (StaleBranchPlan, error) {
-	return planStaleBranchReconciliation(ctx, gateDir, workDir, branch, liveHead, runOwnedHead, true)
+// PlanMirrorPublicationReconciliation is the pipeline-publication variant of
+// PlanStaleBranchReconciliation: it also leaves a newer descendant of the live
+// head in place. runOwnedHeads are the exact heads the publishing run itself
+// placed on the private mirror - Run.SubmittedHeadSHA and, once the run has
+// published, its durable Run.LastPushedSHA - and nothing else. Neither an
+// agent-created head nor any other recorded head is eligible; every other
+// mirror head still needs the full preservation proof or the recovery-anchor
+// preservation credit.
+func PlanMirrorPublicationReconciliation(ctx context.Context, gateDir, workDir, branch, liveHead string, resolveUpstream ReconciliationUpstreamResolver, runOwnedHeads ...string) (StaleBranchPlan, error) {
+	return planStaleBranchReconciliation(ctx, gateDir, workDir, branch, liveHead, resolveUpstream, true, runOwnedHeads...)
 }
 
-func planStaleBranchReconciliation(ctx context.Context, gateDir, workDir, branch, liveHead, runOwnedHead string, preserveDescendants bool) (StaleBranchPlan, error) {
+func planStaleBranchReconciliation(ctx context.Context, gateDir, workDir, branch, liveHead string, resolveUpstream ReconciliationUpstreamResolver, preserveDescendants bool, runOwnedHeads ...string) (StaleBranchPlan, error) {
 	var plan StaleBranchPlan
 	branch = strings.TrimSpace(branch)
 	liveHead = strings.TrimSpace(liveHead)
-	runOwnedHead = strings.TrimSpace(runOwnedHead)
 	if branch == "" || liveHead == "" {
 		return plan, fmt.Errorf("reconcile stale gate branch: branch and live head are required")
 	}
@@ -119,25 +144,56 @@ func planStaleBranchReconciliation(ctx context.Context, gateDir, workDir, branch
 			return plan, nil
 		}
 	}
-	if gateHead != runOwnedHead {
+	if !isRunOwnedHead(gateHead, runOwnedHeads) {
 		atRiskCommits, err := privateCommitsAbsentFromLive(ctx, gateDir, liveHead, gateHead)
 		if err != nil {
 			return plan, fmt.Errorf("compare private mirror content for %s: %w", branchRef, err)
 		}
-		if len(atRiskCommits) > 0 {
-			atRisk := make([]string, 0, len(atRiskCommits))
-			for _, commit := range atRiskCommits {
+		// Recovery anchors are the tool's own sanctioned preservation record:
+		// terminalization pins unpublished heads under recover/, and rewritten
+		// remote recovery pins superseded pushes under recover-rewritten/ in
+		// the worktree or gate. PreserveRecoveryAnchor never replaces evidence
+		// (a conflicting anchor fails closed). A commit that
+		// one of those anchors keeps reachable is not at risk of being lost, so
+		// it is re-derived out of the at-risk set instead of deadlocking the
+		// recover -> rerun -> push loop that wrote the anchor in the first
+		// place. This is a preservation credit, not containment evidence: the
+		// surviving content still has to be proven by the checks above for any
+		// commit no anchor holds.
+		satisfiers := reconcileSatisfiers(runOwnedHeads)
+		preserved, err := preservedByRecoveryAnchors(ctx, gateDir, liveHead, atRiskCommits, workDir)
+		if err != nil {
+			return plan, fmt.Errorf("inspect recovery anchors for %s: %w", branchRef, err)
+		}
+		remaining := make([]string, 0, len(atRiskCommits))
+		for _, commit := range atRiskCommits {
+			if _, ok := preserved[commit]; !ok {
+				remaining = append(remaining, commit)
+			}
+		}
+		if len(remaining) > 0 && resolveUpstream != nil {
+			if contained, err := privateTreeSurvivesBaseDeletion(ctx, gateDir, liveHead, gateHead, resolveUpstream()); contained && err == nil {
+				remaining = nil
+			}
+		}
+		if len(remaining) > 0 {
+			atRisk := make([]string, 0, len(remaining))
+			for _, commit := range remaining {
 				description, describeErr := git.Run(ctx, gateDir, "show", "-s", "--format=%H %s", commit)
 				if describeErr != nil {
 					return plan, fmt.Errorf("describe at-risk private mirror commit %s: %w", commit, describeErr)
 				}
 				atRisk = append(atRisk, description)
 			}
-			return plan, fmt.Errorf(
-				"refusing to reconcile private mirror ref %s: %d at-risk commit(s) contain content absent from live head %s: %s",
-				branchRef, len(atRisk), liveHead, strings.Join(atRisk, "; "),
+			refusal := fmt.Errorf(
+				"refusing to reconcile private mirror ref %s: %d at-risk commit(s) contain content absent from live head %s: %s. "+
+					"Clears on any of: %s",
+				branchRef, len(remaining), liveHead, strings.Join(atRisk, "; "),
+				joinSatisfiers(satisfiers),
 			)
+			return plan, refusal
 		}
+		plan.PreservedByRecovery = preserved
 	}
 
 	return StaleBranchPlan{
@@ -147,7 +203,30 @@ func planStaleBranchReconciliation(ctx context.Context, gateDir, workDir, branch
 		BranchRef:            branchRef,
 		PreviousHead:         gateHead,
 		ArchiveTag:           archiveTag,
+		PreservedByRecovery:  plan.PreservedByRecovery,
 	}, nil
+}
+
+// isRunOwnedHead reports whether the private mirror head is exactly one of the
+// run-owned heads. Matching is on the full object ID only: an abbreviated or
+// empty entry never matches, so an unknown owner cannot widen the exception.
+func isRunOwnedHead(gateHead string, runOwnedHeads []string) bool {
+	for _, owned := range runOwnedHeads {
+		if owned = strings.TrimSpace(owned); owned != "" && owned == gateHead {
+			return true
+		}
+	}
+	return false
+}
+
+// hasRunOwnedHead reports whether the caller supplied any run-owned head.
+func hasRunOwnedHead(runOwnedHeads []string) bool {
+	for _, owned := range runOwnedHeads {
+		if strings.TrimSpace(owned) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // ApplyStaleBranchReconciliation archives the planned head and then removes the
@@ -244,16 +323,175 @@ func ArchivedHeadRecorded(ctx context.Context, gateDir, branch, head string) boo
 	return err == nil && objectType == "commit"
 }
 
-// privateCommitsAbsentFromLive names private-only commits lacking matching
-// per-file patches, or the entire private-only range when final-tree survival
-// cannot be proven.
+// recoveryAnchorPrefix is the ref namespace terminalization pins a run's
+// unpublished pipeline head to (custody.RecoveryRef). An anchor is created only
+// by the guarded custody path and never replaced: PreserveRecoveryAnchor
+// creates it with an expected-old-value of the zero ID and fails closed on any
+// conflicting existing ref, so a commit reachable from one is held by
+// deliberate, immutable preservation evidence rather than by accident.
+const recoveryAnchorPrefix = "refs/no-mistakes/recover/"
+
+// Rewritten-remote recovery uses a separate, generation-scoped namespace to
+// preserve each superseded push without replacing earlier custody evidence.
+const rewrittenRecoveryAnchorPrefix = "refs/no-mistakes/recover-rewritten/"
+
+type recoveryAnchor struct {
+	ref  string
+	head string
+}
+
+// listRecoveryAnchors returns the direct commit targets under
+// refs/no-mistakes/recover/ and recover-rewritten/ by default. for-each-ref
+// reports a direct commit ref as
+// exactly three fields and a symbolic ref with a fourth %(symref) field, so a
+// symbolic, zero, or non-commit target is skipped rather than dereferenced:
+// it contributes no preservation evidence, and skipping is the conservative
+// direction (nothing gets credited).
+func listRecoveryAnchors(ctx context.Context, repoDir string, prefixes ...string) ([]recoveryAnchor, error) {
+	if len(prefixes) == 0 {
+		prefixes = []string{recoveryAnchorPrefix, rewrittenRecoveryAnchorPrefix}
+	}
+	args := append([]string{"for-each-ref", "--format=%(refname) %(objectname) %(objecttype) %(symref)"}, prefixes...)
+	out, err := git.Run(ctx, repoDir, args...)
+	if err != nil {
+		return nil, err
+	}
+	var anchors []recoveryAnchor
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 3 || fields[2] != "commit" {
+			continue
+		}
+		ref, head := fields[0], fields[1]
+		if git.IsZeroSHA(head) {
+			continue
+		}
+		anchors = append(anchors, recoveryAnchor{ref: ref, head: head})
+	}
+	return anchors, nil
+}
+
+// reconcileSatisfiers names the proofs that can clear a reconciliation refusal
+// in this call shape, so the refusal is actionable instead of a dead end. The
+// recovery-anchor credit is always last.
+func reconcileSatisfiers(runOwnedHeads []string) []string {
+	satisfiers := []string{
+		"the live head descending from the private head (ancestry)",
+		"tree-survival proof (a tree-preserving merge placing the content in the live history)",
+	}
+	if hasRunOwnedHead(runOwnedHeads) {
+		satisfiers = append(satisfiers, "the private head being exactly the publishing run's Run.SubmittedHeadSHA or Run.LastPushedSHA (Decision 41-A)")
+	}
+	return append(satisfiers, "a refs/no-mistakes/recover/<run> or refs/no-mistakes/recover-rewritten/<run>/<generation> recovery anchor reaching the commit")
+}
+
+func joinSatisfiers(satisfiers []string) string {
+	if len(satisfiers) == 1 {
+		return satisfiers[0]
+	}
+	return strings.Join(satisfiers[:len(satisfiers)-1], "; ") + "; or " + satisfiers[len(satisfiers)-1]
+}
+
+// maxRecoveryCandidates bounds how many candidate commits one recovery-anchor
+// membership scan passes to git, keeping each rev-list argument list bounded.
+// Larger candidate sets are scanned in successive batches, never truncated or
+// refused: dropping any candidate would silently drop its preservation credit
+// and reintroduce the deadlock this credit exists to prevent.
+const maxRecoveryCandidates = 512
+
+// preservedByRecoveryAnchors reports, for each candidate commit only, a
+// recovery anchor that keeps it reachable in the gate or invoking worktree.
+// Reachable means reachable: the anchor's history contains the commit, so the
+// object and its history survive whatever happens to the private branch ref.
 //
-// The private side is computed first so the live scan can be bounded to the
-// paths the private commits actually touch. Comparison stops at the first
-// unmatched patch within each commit, but visits every private-only commit.
-// A rebased live head otherwise carries every default-branch
-// commit since the merge base, and hashing each of those files would cost
-// thousands of git invocations to answer a question about a handful of paths.
+// The membership scan excludes liveHead as well as the anchors. The candidates
+// are private-only commits, so that walk is bounded by the private-only range
+// rather than by the history the anchors or the live branch can see; anchors
+// accumulate for the life of the gate. Attribution then probes anchors only for
+// the credited commits, stopping at the first anchor that covers each.
+//
+// This is a PRESERVATION credit only. It says nothing about whether the content
+// lands in the published tree, which the ancestry and tree-survival
+// checks are responsible for proving. It exists so that the sanctioned
+// recover -> rerun -> push loop cannot deadlock against the very anchor that
+// loop wrote to declare the work preserved.
+func preservedByRecoveryAnchors(ctx context.Context, gateDir, liveHead string, commits []string, workDirs ...string) (map[string]string, error) {
+	preserved := make(map[string]string)
+	if len(commits) == 0 {
+		return preserved, nil
+	}
+	anchors, err := listRecoveryAnchors(ctx, gateDir)
+	if err != nil {
+		return nil, err
+	}
+	// recoverRemoteRewritten prefers the invoking worktree when it has the
+	// superseded object. Consult those direct anchors too, staging their exact
+	// targets for the same bounded membership proof in the gate. Fetching by
+	// ref with an expected commit fails closed if it moved. No durable ref is
+	// created or replaced while planning; apply still archives the exact
+	// private head before deleting its branch.
+	for _, workDir := range workDirs {
+		local, err := listRecoveryAnchors(ctx, workDir, rewrittenRecoveryAnchorPrefix)
+		if err != nil {
+			return nil, err
+		}
+		for _, anchor := range local {
+			if err := git.FetchRemoteRef(ctx, gateDir, workDir, anchor.ref, anchor.head); err != nil {
+				return nil, fmt.Errorf("stage rewritten recovery anchor %s: %w", anchor.ref, err)
+			}
+			anchors = append(anchors, anchor)
+		}
+	}
+	if len(anchors) == 0 {
+		return preserved, nil
+	}
+	anchorHeads := make([]string, 0, len(anchors))
+	for _, anchor := range anchors {
+		anchorHeads = append(anchorHeads, anchor.head)
+	}
+
+	// One scan per batch: the candidates NO anchor reaches. Its complement is
+	// preserved.
+	unreachedSet := make(map[string]bool)
+	for start := 0; start < len(commits); start += maxRecoveryCandidates {
+		batch := commits[start:min(start+maxRecoveryCandidates, len(commits))]
+		args := make([]string, 0, len(batch)+len(anchorHeads)+2)
+		args = append(args, batch...)
+		args = append(args, "--not", liveHead)
+		args = append(args, anchorHeads...)
+		unreached, err := commitList(ctx, gateDir, args...)
+		if err != nil {
+			return nil, err
+		}
+		for _, commit := range unreached {
+			unreachedSet[commit] = true
+		}
+	}
+	for _, commit := range commits {
+		if unreachedSet[commit] {
+			continue
+		}
+		// Attribution only, for the credited commits, stopping at the first
+		// anchor that covers each one.
+		for _, anchor := range anchors {
+			if _, err := git.Run(ctx, gateDir, "merge-base", "--is-ancestor", commit, anchor.head); err == nil {
+				preserved[commit] = anchor.ref
+				break
+			}
+		}
+	}
+	return preserved, nil
+}
+
+// privateCommitsAbsentFromLive returns nil when the private head's content is
+// proven to survive in the live history, and the entire private-only range
+// otherwise. A clean merge of the private head into the live head that leaves
+// the live tree unchanged proves every commit contained, including a rebased
+// copy whose patch ID differs only by context the base moved; when that merge
+// conflicts, privateTreeSurvives proves survival instead. Both are whole-tree
+// proofs, so a commit's own patch ID is never required to match: a rebase that
+// moved context and a later live edit of the copied lines would otherwise
+// refuse content that demonstrably landed.
 func privateCommitsAbsentFromLive(ctx context.Context, repoDir, liveHead, privateHead string) ([]string, error) {
 	privateOnly, err := commitList(ctx, repoDir, "--right-only", liveHead+"..."+privateHead)
 	if err != nil {
@@ -262,108 +500,195 @@ func privateCommitsAbsentFromLive(ctx context.Context, repoDir, liveHead, privat
 	if len(privateOnly) == 0 {
 		return nil, nil
 	}
-
-	type privateCommit struct {
-		sha        string
-		patches    []string
-		comparable bool
+	if contained, err := mergeLeavesTree(ctx, repoDir, liveHead, privateHead); err != nil || contained {
+		return nil, err
 	}
-	privateCommits := make([]privateCommit, 0, len(privateOnly))
+	paths, err := privateOnlyPaths(ctx, repoDir, privateOnly)
+	if err != nil {
+		return nil, err
+	}
+	survives, err := privateTreeSurvives(ctx, repoDir, liveHead, privateHead, paths)
+	if err != nil {
+		return nil, err
+	}
+	if survives {
+		return nil, nil
+	}
+	return privateOnly, nil
+}
+
+// privateTreeSurvivesBaseDeletion handles a rebase that accepted deletions from
+// its upstream base. Neither merge-tree nor -X ours resolves modify/delete
+// conflicts. Only paths deleted by the verified upstream base and still absent
+// from live may be removed from the private tree for this proof. All remaining
+// content must pass the ordinary whole-tree survival proof. In particular, a
+// deletion made only on the branch earns no credit.
+func privateTreeSurvivesBaseDeletion(ctx context.Context, repoDir, liveHead, privateHead string, upstream ReconciliationUpstream) (bool, error) {
+	selectedBase := strings.TrimSpace(upstream.BaseBranch)
+	upstreamURL := strings.TrimSpace(upstream.URL)
+	if selectedBase == "" || upstreamURL == "" {
+		return false, nil
+	}
+	if _, err := git.Run(ctx, repoDir, "check-ref-format", "refs/heads/"+selectedBase); err != nil {
+		return false, err
+	}
+	upstreamRef := "refs/heads/" + selectedBase
+	upstreamHead, err := git.LsRemote(ctx, repoDir, upstreamURL, upstreamRef)
+	if err != nil || upstreamHead == "" {
+		return false, err
+	}
+	if err := git.FetchRemoteRef(ctx, repoDir, upstreamURL, upstreamRef, upstreamHead); err != nil {
+		return false, err
+	}
+	base, err := git.Run(ctx, repoDir, "merge-base", "--all", liveHead, upstreamHead)
+	if err != nil {
+		return false, err
+	}
+	common, err := git.Run(ctx, repoDir, "merge-base", "--all", liveHead, privateHead)
+	if err != nil {
+		return false, err
+	}
+	// Criss-cross ancestry has no unique deletion boundary.
+	if len(strings.Fields(base)) != 1 || len(strings.Fields(common)) != 1 {
+		return false, nil
+	}
+	// A selected base rolled back behind the fork is not evidence that the
+	// branch integrated a deletion. Comparing its older tree would otherwise
+	// misread files introduced before the fork as upstream deletions.
+	if _, err := git.Run(ctx, repoDir, "merge-base", "--is-ancestor", common, base); err != nil {
+		return false, nil
+	}
+	deleted, err := git.RunRaw(ctx, repoDir, "diff-tree", "--no-commit-id", "--name-only", "--diff-filter=D", "--no-renames", "-r", "-z", common, base)
+	if err != nil || len(deleted) == 0 {
+		return false, err
+	}
+	livePaths, err := git.RunRaw(ctx, repoDir, "ls-tree", "--name-only", "-r", "-z", liveHead)
+	if err != nil {
+		return false, err
+	}
+	present := make(map[string]bool)
+	for _, path := range strings.Split(string(livePaths), "\x00") {
+		present[path] = true
+	}
+	var removed strings.Builder
+	for _, path := range strings.Split(strings.TrimSuffix(string(deleted), "\x00"), "\x00") {
+		if path != "" && !present[path] {
+			removed.WriteString(path)
+			removed.WriteByte(0)
+		}
+	}
+	if removed.Len() == 0 {
+		return false, nil
+	}
+	indexDir, err := os.MkdirTemp("", "no-mistakes-deletion-proof-")
+	if err != nil {
+		return false, err
+	}
+	defer os.RemoveAll(indexDir)
+	// update-index requires a worktree even for --force-remove. Give the
+	// copied index an empty scratch worktree, never the invoking worktree.
+	env := []string{"GIT_INDEX_FILE=" + filepath.Join(indexDir, "index"), "GIT_WORK_TREE=" + indexDir}
+	if _, err := git.RunWithEnv(ctx, repoDir, env, "read-tree", privateHead); err != nil {
+		return false, err
+	}
+	if _, err := git.RunWithEnvAndInput(ctx, repoDir, env, removed.String(), "update-index", "--force-remove", "-z", "--stdin"); err != nil {
+		return false, err
+	}
+	tree, err := git.RunWithEnv(ctx, repoDir, env, "write-tree")
+	if err != nil {
+		return false, err
+	}
+	env = append(env, "GIT_AUTHOR_NAME=no-mistakes", "GIT_AUTHOR_EMAIL=no-mistakes@localhost",
+		"GIT_COMMITTER_NAME=no-mistakes", "GIT_COMMITTER_EMAIL=no-mistakes@localhost",
+		"GIT_AUTHOR_DATE=2000-01-01T00:00:00Z", "GIT_COMMITTER_DATE=2000-01-01T00:00:00Z")
+	projected, err := git.RunWithEnv(ctx, repoDir, env, "-c", "commit.gpgsign=false", "commit-tree", tree, "-p", privateHead, "-m", "private mirror proof with upstream deletions")
+	if err != nil {
+		return false, err
+	}
+	absent, err := privateCommitsAbsentFromLive(ctx, repoDir, liveHead, projected)
+	return len(absent) == 0 && err == nil, err
+}
+
+// privateOnlyPaths names the paths the private-only commits touch, bounding
+// the live scan for a survival point to those paths. A merge commit
+// contributes no paths of its own: its combined meaning is not safely
+// represented by first-parent patches.
+func privateOnlyPaths(ctx context.Context, repoDir string, commits []string) (map[string]bool, error) {
 	paths := make(map[string]bool)
-	for _, commit := range privateOnly {
-		patches, comparable, err := perFilePatchIDs(ctx, repoDir, commit)
+	for _, commit := range commits {
+		rawPaths, err := git.RunRaw(ctx, repoDir, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", commit)
 		if err != nil {
 			return nil, err
 		}
-		privateCommits = append(privateCommits, privateCommit{sha: commit, patches: patches, comparable: comparable})
-		if !comparable {
-			continue
-		}
-		for _, patch := range patches {
-			path, _, ok := strings.Cut(patch, "\x00")
-			if ok {
-				paths[path] = true
+		for _, rawPath := range strings.Split(strings.TrimSuffix(string(rawPaths), "\x00"), "\x00") {
+			if rawPath != "" {
+				paths[rawPath] = true
 			}
 		}
 	}
-
-	livePatches, err := liveSidePatchIDs(ctx, repoDir, liveHead, privateHead, paths)
-	if err != nil {
-		return nil, err
-	}
-
-	var atRisk []string
-	for _, commit := range privateCommits {
-		if !commit.comparable {
-			atRisk = append(atRisk, commit.sha)
-			continue
-		}
-		remaining := make(map[string]int, len(livePatches))
-		for patch, count := range livePatches {
-			remaining[patch] = count
-		}
-		represented := true
-		for _, patch := range commit.patches {
-			if remaining[patch] == 0 {
-				represented = false
-				break
-			}
-			remaining[patch]--
-		}
-		if !represented {
-			atRisk = append(atRisk, commit.sha)
-			continue
-		}
-		for patch, count := range remaining {
-			livePatches[patch] = count
-		}
-	}
-	mergedTree, mergeErr := git.Run(ctx, repoDir, "merge-tree", "--write-tree", liveHead, privateHead)
-	if mergeErr != nil {
-		return privateOnly, nil
-	}
-	liveTree, err := git.Run(ctx, repoDir, "rev-parse", "--verify", liveHead+"^{tree}")
-	if err != nil {
-		return nil, err
-	}
-	if mergedTree != liveTree {
-		return privateOnly, nil
-	}
-	return atRisk, nil
+	return paths, nil
 }
 
-// liveSidePatchIDs collects per-file patch identities from the live-only
-// history, restricted to the paths the private side needs proven.
-func liveSidePatchIDs(ctx context.Context, repoDir, liveHead, privateHead string, paths map[string]bool) (map[string]int, error) {
-	livePatches := make(map[string]int)
+// maxSurvivalCandidates bounds the first-parent live commits tried as
+// survival points. Past it the proof fails closed.
+const maxSurvivalCandidates = 64
+
+// privateTreeSurvives proves the private head's changes are present in the
+// live history once the direct proof, a clean three-way merge of the private
+// head into the live head that leaves the live tree unchanged, has failed.
+//
+// A rebased branch whose later live commits edit the lines the private commits
+// wrote fails that proof by conflicting although nothing was dropped, so this
+// proof has two halves. Resolving each conflicting hunk toward the live
+// head must still leave the live tree unchanged, so every private hunk that
+// merges cleanly is already live and a change the live head reverted or lacks
+// still refuses. And some first-parent live commit touching the private paths
+// must pass the direct proof, placing all of the private content in the live
+// history. First-parent only, so a merge that discarded a side branch never
+// serves as that point.
+func privateTreeSurvives(ctx context.Context, repoDir, liveHead, privateHead string, paths map[string]bool) (bool, error) {
 	if len(paths) == 0 {
-		return livePatches, nil
+		return false, nil
 	}
-	args := []string{"--full-history", "--left-only", liveHead + "..." + privateHead, "--"}
+	if ok, err := mergeLeavesTree(ctx, repoDir, liveHead, privateHead, "-X", "ours"); err != nil || !ok {
+		return false, err
+	}
+	args := []string{"--first-parent", liveHead, "^" + privateHead, "--"}
 	for path := range paths {
 		args = append(args, ":(literal)"+path)
 	}
-	liveOnly, err := commitList(ctx, repoDir, args...)
+	candidates, err := commitList(ctx, repoDir, args...)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	for _, commit := range liveOnly {
-		patches, comparable, err := perFilePatchIDs(ctx, repoDir, commit)
-		if err != nil {
-			return nil, err
+	for i, candidate := range candidates {
+		if i == maxSurvivalCandidates {
+			break
 		}
-		if !comparable {
+		if candidate == liveHead {
 			continue
 		}
-		for _, patch := range patches {
-			path, _, ok := strings.Cut(patch, "\x00")
-			if !ok || !paths[path] {
-				continue
-			}
-			livePatches[patch]++
+		if ok, err := mergeLeavesTree(ctx, repoDir, candidate, privateHead); err != nil || ok {
+			return ok, err
 		}
 	}
-	return livePatches, nil
+	return false, nil
+}
+
+// mergeLeavesTree reports whether merging privateHead into liveCommit with the
+// given merge options is clean and leaves liveCommit's tree unchanged. A Git
+// too old for an option fails the merge, and so the proof.
+func mergeLeavesTree(ctx context.Context, repoDir, liveCommit, privateHead string, options ...string) (bool, error) {
+	args := append([]string{"merge-tree", "--write-tree"}, options...)
+	mergedTree, mergeErr := git.Run(ctx, repoDir, append(args, liveCommit, privateHead)...)
+	if mergeErr != nil {
+		return false, nil
+	}
+	liveTree, err := git.Run(ctx, repoDir, "rev-parse", "--verify", liveCommit+"^{tree}")
+	if err != nil {
+		return false, err
+	}
+	return mergedTree == liveTree, nil
 }
 
 func commitList(ctx context.Context, repoDir string, args ...string) ([]string, error) {
@@ -372,39 +697,4 @@ func commitList(ctx context.Context, repoDir string, args ...string) ([]string, 
 		return nil, err
 	}
 	return strings.Fields(out), nil
-}
-
-func perFilePatchIDs(ctx context.Context, repoDir, commit string) ([]string, bool, error) {
-	parentLine, err := git.Run(ctx, repoDir, "rev-list", "--parents", "-n", "1", commit)
-	if err != nil {
-		return nil, false, err
-	}
-	parents := strings.Fields(parentLine)
-	if len(parents) > 2 {
-		// A merge's combined meaning is not safely represented by first-parent
-		// patches. It remains at risk unless direct ancestry proved containment.
-		return nil, false, nil
-	}
-	parent := git.EmptyTreeSHA
-	if len(parents) == 2 {
-		parent = parents[1]
-	}
-	rawPaths, err := git.RunRaw(ctx, repoDir, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", commit)
-	if err != nil {
-		return nil, false, err
-	}
-	var patches []string
-	for _, rawPath := range strings.Split(strings.TrimSuffix(string(rawPaths), "\x00"), "\x00") {
-		if rawPath == "" {
-			continue
-		}
-		patchID, err := git.StablePatchID(ctx, repoDir, parent, commit, rawPath)
-		if err != nil {
-			return nil, false, err
-		}
-		if patchID != "" {
-			patches = append(patches, rawPath+"\x00"+patchID)
-		}
-	}
-	return patches, true, nil
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/branchsync"
+	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	gatepkg "github.com/kunchenguid/no-mistakes/internal/gate"
 	"github.com/kunchenguid/no-mistakes/internal/git"
@@ -39,9 +40,9 @@ func (s *PushStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 			return nil, fmt.Errorf("prepare formatter dependencies: %w", err)
 		}
 		sctx.Log(fmt.Sprintf("running formatter: %s", fmtCmd))
-		output, exitCode, err := runStepShellCommand(sctx, fmtCmd)
+		output, exitCode, err := runRepositoryCommand(sctx, "format", fmtCmd)
 		if err != nil {
-			sctx.Log(fmt.Sprintf("warning: format command failed: %v", err))
+			sctx.Log(fmt.Sprintf("warning: format command failed: %v: %s", err, output))
 		} else if exitCode != 0 {
 			sctx.Log(fmt.Sprintf("warning: format command exited with code %d: %s", exitCode, output))
 		}
@@ -57,10 +58,19 @@ func (s *PushStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 	}
 	if strings.TrimSpace(status) != "" {
 		sctx.Log("committing agent changes...")
+		// A configured commit.fix_message renders this subject too; the
+		// built-in template keeps the historical subject. Rendering first
+		// leaves nothing staged when the template rejects the branch.
+		message := "no-mistakes: apply agent fixes"
+		if tmpl := sctx.Config.Commit.FixMessage; tmpl != "" && tmpl != config.DefaultFixMessageTemplate {
+			if message, err = sctx.Config.Commit.RenderFixMessageForBranch(s.Name(), "apply agent fixes", sctx.Run.Branch); err != nil {
+				return nil, fmt.Errorf("render push commit message: %w", err)
+			}
+		}
 		if err := stagePipelineChanges(sctx); err != nil {
 			return nil, fmt.Errorf("stage agent changes: %w", err)
 		}
-		if err := commitPipelineCorrection(ctx, sctx.WorkDir, "no-mistakes: apply agent fixes", sctx.Log); err != nil {
+		if err := commitPipelineCorrection(ctx, sctx.WorkDir, message, sctx.Log); err != nil {
 			return nil, fmt.Errorf("commit agent changes: %w", err)
 		}
 		headSHA, err := git.HeadSHA(ctx, sctx.WorkDir)
@@ -119,7 +129,17 @@ func (s *PushStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, e
 // revalidation); pass this run's current steps (sctx.DB.GetStepsByRun) for
 // the ordinary Push step.
 func publishRunHead(sctx *pipeline.StepContext, headBeingPushed, localRefUpdate string, attestationSteps []*db.StepResult) error {
+	// Refuse before remote reads, attestation writes, or mirror reconciliation.
+	// Both ordinary pushes and direct CI-repair publication pass this boundary.
+	if err := assertExternalPublisherPolicy(sctx, headBeingPushed); err != nil {
+		return err
+	}
 	ctx := sctx.Ctx
+	if sctx.Run.Integration != nil {
+		if _, err := sctx.Run.Integration.RuntimeURL(ctx, sctx.Repo.WorkingPath); err != nil {
+			return err
+		}
+	}
 	ref := normalizedBranchRef(sctx.Run.Branch)
 	branch := strings.TrimPrefix(ref, "refs/heads/")
 
@@ -137,8 +157,9 @@ func publishRunHead(sctx *pipeline.StepContext, headBeingPushed, localRefUpdate 
 		return err
 	}
 	// Prove the private mirror is safe to reconcile BEFORE anything is
-	// published: outside the exact submitted-head exception, unproven private
-	// content must refuse while the branch is intact. Applying the plan is deferred
+	// published: outside the exact run-owned-head exception and the
+	// recovery-anchor preservation credit, unproven private content must
+	// refuse while the branch is intact. Applying the plan is deferred
 	// until the upstream push is verified, because a refused or failed push is
 	// a designed outcome and a gate left with no branch ref would strand
 	// `rerun` and branch-sync recovery on a branch that never published.
@@ -220,22 +241,31 @@ func publishRunHead(sctx *pipeline.StepContext, headBeingPushed, localRefUpdate 
 		}
 	}
 
-	if err := sctx.DB.UpdateRunPublication(sctx.Run.ID, db.PushBinding{
+	binding := db.PushBinding{
 		HeadSHA:           headBeingPushed,
 		TargetKind:        pushTarget,
 		TargetFingerprint: branchsync.TargetFingerprint(pushURL),
 		Ref:               ref,
-	}); err != nil {
+	}
+	if err := sctx.DB.UpdateRunPublication(sctx.Run.ID, binding); err != nil {
 		return err
 	}
+	sctx.Shared.SetPublishedPush(pipeline.PublishedPush{
+		RunID:           sctx.Run.ID,
+		RepoID:          sctx.Repo.ID,
+		Binding:         binding,
+		PreviousHeadSHA: decision.remoteSHA,
+	})
 	sctx.Run.HeadSHA = headBeingPushed
 	return nil
 }
 
 // planGateMirrorReconciliation inspects the gate mirror without mutating it.
-// Only the exact submitted head is eligible for the policy exception owned by
-// docs/src/content/docs/concepts/gate-model.md. Do not substitute an agent-created
-// or later recorded head: those still require preservation checks.
+// Only the heads this run itself placed on the mirror - its exact submitted
+// head and its exact durable last-published head - are eligible for the policy
+// exception owned by docs/src/content/docs/concepts/gate-model.md. Do not
+// substitute an agent-created or other recorded head: those still require
+// preservation checks.
 func planGateMirrorReconciliation(ctx context.Context, sctx *pipeline.StepContext, ref, branch, headBeingPushed string) (gatepkg.StaleBranchPlan, error) {
 	var plan gatepkg.StaleBranchPlan
 	if sctx.Repo == nil || strings.TrimSpace(sctx.GateDir) == "" {
@@ -248,7 +278,14 @@ func planGateMirrorReconciliation(ctx context.Context, sctx *pipeline.StepContex
 		}
 		return plan, fmt.Errorf("update gate mirror ref %s before push: stat repository: %w", ref, err)
 	}
-	plan, err := gatepkg.PlanMirrorPublicationReconciliation(ctx, gateDir, sctx.WorkDir, branch, headBeingPushed, runOwnedSubmittedHead(sctx))
+	publishedHead, err := runOwnedPublishedHead(sctx)
+	if err != nil {
+		return plan, fmt.Errorf("update gate mirror ref %s before push: %w", ref, err)
+	}
+	resolveUpstream := func() gatepkg.ReconciliationUpstream {
+		return gatepkg.ReconciliationUpstream{URL: resolveUpstreamURL(sctx), BaseBranch: effectivePRBaseBranch(sctx)}
+	}
+	plan, err = gatepkg.PlanMirrorPublicationReconciliation(ctx, gateDir, sctx.WorkDir, branch, headBeingPushed, resolveUpstream, runOwnedSubmittedHead(sctx), publishedHead)
 	if err != nil {
 		return gatepkg.StaleBranchPlan{}, fmt.Errorf("update gate mirror ref %s before push: %w", ref, err)
 	}
@@ -260,6 +297,27 @@ func runOwnedSubmittedHead(sctx *pipeline.StepContext) string {
 		return ""
 	}
 	return strings.TrimSpace(*sctx.Run.SubmittedHeadSHA)
+}
+
+// runOwnedPublishedHead returns the head this run last published, read from
+// the durable run record. Once a run has published, the mirror carries that
+// head rather than the submitted one, so a reviewed rewrite of an already
+// published run - a CI merge-conflict repair revalidated from Review - needs
+// the same exception to replace it. UpdateRunPublication writes the value only
+// after a verified push and mirror settlement, so it is never an external or
+// newer head, and the upstream push is leased on the same SHA
+// (lastKnownBranchTip). The in-memory run is not the source: publication
+// advances only its HeadSHA, so within one executor pass its LastPushedSHA
+// still predates the first push.
+func runOwnedPublishedHead(sctx *pipeline.StepContext) (string, error) {
+	run, err := sctx.DB.GetRun(sctx.Run.ID)
+	if err != nil {
+		return "", fmt.Errorf("load durable publication: %w", err)
+	}
+	if run == nil || run.LastPushedSHA == nil {
+		return "", nil
+	}
+	return strings.TrimSpace(*run.LastPushedSHA), nil
 }
 
 func updateGateMirrorAfterPush(ctx context.Context, sctx *pipeline.StepContext, ref, headBeingPushed string, mirrorPlan gatepkg.StaleBranchPlan) (err error) {
@@ -391,18 +449,45 @@ func shortObjectID(value string) string {
 // pushed head, then prior pipeline runs for the same repo and branch, and
 // finally falls back to the worktree's remote-tracking ref.
 func lastKnownBranchTip(ctx context.Context, sctx *pipeline.StepContext, branch string, fork bool) string {
-	if sctx.Run != nil && sctx.Run.LastPushedSHA != nil && strings.TrimSpace(*sctx.Run.LastPushedSHA) != "" {
+	// Publication updates the durable run row after the remote and mirror settle,
+	// but the executor's in-memory run only advances HeadSHA. Reload the current
+	// run first so a later reviewed rewrite leases against the same LastPushedSHA
+	// that qualified its mirror reconciliation, rather than an older in-memory
+	// generation.
+	if sctx.DB != nil && sctx.Run != nil {
+		if run, err := sctx.DB.GetRun(sctx.Run.ID); err == nil {
+			if run != nil && run.LastPushedSHA != nil && strings.TrimSpace(*run.LastPushedSHA) != "" {
+				return strings.TrimSpace(*run.LastPushedSHA)
+			}
+		} else if sctx.Run.LastPushedSHA != nil && strings.TrimSpace(*sctx.Run.LastPushedSHA) != "" {
+			// Preserve the existing best-effort fallback only when the durable
+			// lookup itself fails; a successful lookup with no publication must
+			// not be replaced by a stale in-memory value.
+			return strings.TrimSpace(*sctx.Run.LastPushedSHA)
+		}
+	} else if sctx.Run != nil && sctx.Run.LastPushedSHA != nil && strings.TrimSpace(*sctx.Run.LastPushedSHA) != "" {
 		return strings.TrimSpace(*sctx.Run.LastPushedSHA)
 	}
 	if sctx.DB != nil && sctx.Repo != nil {
 		runs, err := sctx.DB.GetRunsByRepo(sctx.Repo.ID)
 		if err == nil {
 			for _, r := range runs {
-				if strings.TrimPrefix(r.Branch, "refs/heads/") == strings.TrimPrefix(branch, "refs/heads/") && r.LastPushedSHA != nil && strings.TrimSpace(*r.LastPushedSHA) != "" {
+				if sameIntegrationDestination(r, sctx.Run) && strings.TrimPrefix(r.Branch, "refs/heads/") == strings.TrimPrefix(branch, "refs/heads/") && r.LastPushedSHA != nil && strings.TrimSpace(*r.LastPushedSHA) != "" {
 					return strings.TrimSpace(*r.LastPushedSHA)
 				}
 			}
 		}
 	}
+	if sctx.Run.Integration != nil && !fork {
+		sha, _ := git.ResolveRef(ctx, sctx.WorkDir, runIntegrationRef(sctx, branch)+"^{commit}")
+		return sha
+	}
 	return lastFetchedBranchTip(ctx, sctx.WorkDir, branch, fork)
+}
+
+func sameIntegrationDestination(a, b *db.Run) bool {
+	if a.Integration == nil || b.Integration == nil {
+		return a.Integration == nil && b.Integration == nil
+	}
+	return a.Integration.URL == b.Integration.URL
 }

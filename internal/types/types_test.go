@@ -6,7 +6,7 @@ import (
 )
 
 func TestRunStatusTerminal(t *testing.T) {
-	terminal := []RunStatus{RunCompleted, RunFailed, RunCancelled, RunCIMonitorInterrupted}
+	terminal := []RunStatus{RunCompleted, RunFailed, RunCancelled, RunChecksPassed, RunCIMonitorInterrupted, RunHandedOff}
 	for _, s := range terminal {
 		if !s.Terminal() {
 			t.Errorf("status %q: Terminal() = false, want true", s)
@@ -69,33 +69,45 @@ func TestStepNameUnmarshalJSON_LegacyBabysit(t *testing.T) {
 }
 
 func TestACPAliasFor(t *testing.T) {
-	alias, ok := ACPAliasFor(AgentCursor)
-	if !ok {
-		t.Fatal("cursor should be registered as an ACP alias")
-	}
-	if alias.Target != "cursor" {
-		t.Fatalf("target = %q, want cursor", alias.Target)
-	}
-	if alias.DefaultCommand != "cursor-agent acp" {
-		t.Fatalf("default command = %q, want cursor-agent acp", alias.DefaultCommand)
-	}
-	if alias.DefaultCommandBinary() != "cursor-agent" {
-		t.Fatalf("default command binary = %q, want cursor-agent", alias.DefaultCommandBinary())
-	}
-	targetAlias, ok := ACPAliasForTarget("cursor")
-	if !ok {
-		t.Fatal("cursor target should resolve to an ACP alias")
-	}
-	if targetAlias.Name != AgentCursor {
-		t.Fatalf("target alias name = %q, want %q", targetAlias.Name, AgentCursor)
+	for _, tt := range []struct {
+		name       AgentName
+		target     string
+		command    string
+		commandBin string
+	}{
+		{name: AgentCursor, target: "cursor", command: "cursor-agent acp", commandBin: "cursor-agent"},
+		{name: AgentDevin, target: "devin", command: "devin acp", commandBin: "devin"},
+	} {
+		t.Run(string(tt.name), func(t *testing.T) {
+			alias, ok := ACPAliasFor(tt.name)
+			if !ok {
+				t.Fatalf("%s should be registered as an ACP alias", tt.name)
+			}
+			if alias.Target != tt.target {
+				t.Fatalf("target = %q, want %s", alias.Target, tt.target)
+			}
+			if alias.DefaultCommand != tt.command {
+				t.Fatalf("default command = %q, want %s", alias.DefaultCommand, tt.command)
+			}
+			if alias.DefaultCommandBinary() != tt.commandBin {
+				t.Fatalf("default command binary = %q, want %s", alias.DefaultCommandBinary(), tt.commandBin)
+			}
+			targetAlias, ok := ACPAliasForTarget(tt.target)
+			if !ok {
+				t.Fatalf("%s target should resolve to an ACP alias", tt.target)
+			}
+			if targetAlias.Name != tt.name {
+				t.Fatalf("target alias name = %q, want %q", targetAlias.Name, tt.name)
+			}
+		})
 	}
 
 	aliases := ACPAliases()
-	if len(aliases) != 1 {
-		t.Fatalf("aliases = %v, want only cursor", aliases)
+	if len(aliases) != 2 || aliases[0].Name != AgentCursor || aliases[1].Name != AgentDevin {
+		t.Fatalf("aliases = %v, want cursor then devin", aliases)
 	}
 	aliases[0].Target = "mutated"
-	alias, _ = ACPAliasFor(AgentCursor)
+	alias, _ := ACPAliasFor(AgentCursor)
 	if alias.Target != "cursor" {
 		t.Fatalf("ACPAliases should return a copy, target = %q", alias.Target)
 	}
@@ -110,6 +122,8 @@ func TestACPTargetFor(t *testing.T) {
 	}{
 		{name: "alias name", agent: AgentCursor, wantTarget: "cursor", wantOK: true},
 		{name: "explicit acp alias target", agent: "acp:cursor", wantTarget: "cursor", wantOK: true},
+		{name: "devin alias name", agent: AgentDevin, wantTarget: "devin", wantOK: true},
+		{name: "explicit acp devin target", agent: "acp:devin", wantTarget: "devin", wantOK: true},
 		{name: "explicit acp target", agent: "acp:gemini", wantTarget: "gemini", wantOK: true},
 		{name: "native agent", agent: AgentClaude, wantTarget: "", wantOK: false},
 		{name: "empty target", agent: "acp:", wantTarget: "", wantOK: false},
@@ -136,6 +150,9 @@ func TestACPRawCommand(t *testing.T) {
 		{name: "override wins over alias default", target: "cursor", overrides: map[string]string{"cursor": "/opt/cursor/cursor-agent acp"}, want: "/opt/cursor/cursor-agent acp"},
 		{name: "override is trimmed", target: "cursor", overrides: map[string]string{"cursor": "  cursor-agent acp  "}, want: "cursor-agent acp"},
 		{name: "blank override falls back to alias default", target: "cursor", overrides: map[string]string{"cursor": " \t"}, want: "cursor-agent acp"},
+		{name: "devin alias default without overrides", target: "devin", overrides: nil, want: "devin acp"},
+		{name: "override wins over devin alias default", target: "devin", overrides: map[string]string{"devin": "devin acp --model claude-opus-5-5-high"}, want: "devin acp --model claude-opus-5-5-high"},
+		{name: "blank override falls back to devin alias default", target: "devin", overrides: map[string]string{"devin": " \t"}, want: "devin acp"},
 		{name: "unknown target without override", target: "gemini", overrides: nil, want: ""},
 		{name: "blank override for unknown target", target: "gemini", overrides: map[string]string{"gemini": "   "}, want: ""},
 		{name: "override for unknown target", target: "gemini", overrides: map[string]string{"gemini": "node /tmp/mock-acp.mjs"}, want: "node /tmp/mock-acp.mjs"},
@@ -146,5 +163,29 @@ func TestACPRawCommand(t *testing.T) {
 				t.Fatalf("ACPRawCommand(%q, %v) = %q, want %q", tt.target, tt.overrides, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestUserAbortStepError(t *testing.T) {
+	for _, tc := range []struct {
+		reason, want string
+	}{
+		{"", "aborted by user"},
+		{"   ", "aborted by user"},
+		{"unsafe to land", "aborted by user: unsafe to land"},
+		{"  padded  ", "aborted by user: padded"},
+	} {
+		got := UserAbortStepError(tc.reason)
+		if got != tc.want {
+			t.Errorf("UserAbortStepError(%q) = %q, want %q", tc.reason, got, tc.want)
+		}
+		if !IsUserAbortStepError(got) {
+			t.Errorf("IsUserAbortStepError(%q) = false", got)
+		}
+	}
+	for _, other := range []string{"", "aborted by users", "step review: aborted by user", "agent failed", "aborted by user:"} {
+		if IsUserAbortStepError(other) {
+			t.Errorf("IsUserAbortStepError(%q) = true", other)
+		}
 	}
 }

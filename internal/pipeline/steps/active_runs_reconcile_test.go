@@ -31,6 +31,7 @@ func (s reconcileEnvStep) ReconcileApprovalGate(ctx *pipeline.StepContext) (bool
 }
 
 func TestCIGateReconciliationClearsActiveRunAfterPRBecomesTerminal(t *testing.T) {
+	t.Parallel()
 	for _, terminalState := range []string{"MERGED", "CLOSED"} {
 		t.Run(terminalState, func(t *testing.T) {
 			database, p, run, repo, dir, statePath, env := setupCIGateReconcileTest(t)
@@ -71,6 +72,7 @@ func TestCIGateReconciliationClearsActiveRunAfterPRBecomesTerminal(t *testing.T)
 }
 
 func TestCIGateReconciliationPreservesOpenErrorAndUnknownStates(t *testing.T) {
+	t.Parallel()
 	for _, state := range []string{"OPEN", "ERROR", "UNKNOWN"} {
 		t.Run(state, func(t *testing.T) {
 			database, p, run, repo, dir, statePath, env := setupCIGateReconcileTest(t)
@@ -114,6 +116,7 @@ func TestCIGateReconciliationPreservesOpenErrorAndUnknownStates(t *testing.T) {
 func setupCIGateReconcileTest(t *testing.T) (*db.DB, *paths.Paths, *db.Run, *db.Repo, string, string, []string) {
 	t.Helper()
 	dir, baseSHA, headSHA := setupGitRepo(t)
+	ensureHermeticOrigin(t, dir)
 	p := paths.WithRoot(t.TempDir())
 	if err := p.EnsureDirs(); err != nil {
 		t.Fatal(err)
@@ -131,6 +134,7 @@ func setupCIGateReconcileTest(t *testing.T) (*db.DB, *paths.Paths, *db.Run, *db.
 	if err != nil {
 		t.Fatal(err)
 	}
+	recordPRTestPush(t, &pipeline.StepContext{Ctx: context.Background(), WorkDir: dir, DB: database, Repo: repo, Run: run})
 
 	binDir := fakeCLIBinDir(t)
 	linkTestBinary(t, binDir, "gh")
@@ -141,7 +145,7 @@ func setupCIGateReconcileTest(t *testing.T) (*db.DB, *paths.Paths, *db.Run, *db.
 	env := fakeCLIEnv(binDir, map[string]string{
 		"FAKE_CLI_MODE":        "ci-gh-reconcile",
 		"FAKE_CLI_STATE_PATH":  statePath,
-		"FAKE_CLI_PR_HEAD_SHA": "deadbeef",
+		"FAKE_CLI_PR_HEAD_SHA": headSHA,
 	})
 	return database, p, run, repo, dir, statePath, env
 }

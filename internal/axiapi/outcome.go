@@ -63,13 +63,13 @@ func AutomaticSkips(steps []StepState) []AutomaticSkip {
 // identically to a genuinely green one.
 func Outcome(status, overrideReason string, skips []AutomaticSkip, testOverrideReason string) string {
 	word := outcomeWord(status)
-	if word != "passed" {
+	if word != "passed" && word != "checks-passed" {
 		return word
 	}
 	if overrideReason != "" || testOverrideReason != "" {
 		return "passed-with-override"
 	}
-	if len(skips) > 0 {
+	if word == "passed" && len(skips) > 0 {
 		return "passed-with-skips"
 	}
 	return word
@@ -79,6 +79,10 @@ func outcomeWord(status string) string {
 	switch types.RunStatus(status) {
 	case types.RunCompleted:
 		return "passed"
+	case types.RunChecksPassed:
+		return "checks-passed"
+	case types.RunHandedOff:
+		return "handed-off"
 	case types.RunFailed:
 		return "failed"
 	case types.RunCancelled:

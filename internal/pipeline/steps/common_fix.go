@@ -26,10 +26,9 @@ type fixExecutionOptions struct {
 	ErrorPrefix             string
 	FallbackSummary         string
 	AfterAgentRun           func(*agent.Result) error
-	AgentContext            context.Context
 	// RunAgent overrides the agent-call seam while leaving preparation and
-	// post-agent commit work on the step context. Review uses it to create a
-	// fresh review_agent_timeout context at the instant each fixer starts.
+	// post-agent commit work on the step context. Review uses it to apply a
+	// fresh review_agent_timeout stall budget at the instant each fixer starts.
 	RunAgent func(agent.RunOpts) (*agent.Result, error)
 	// SessionRole, when set, runs the fix turn in that durable review-loop
 	// session (the review step's fixer role). Steps outside the review loop
@@ -40,6 +39,10 @@ type fixExecutionOptions struct {
 	// Workload records the bounded size of the change under fix for local
 	// telemetry. Optional; nil leaves the invocation's workload unknown.
 	Workload *agent.InvocationWorkload
+	// ReportBlockedVerification asks the fixer for the optional
+	// verification_blocked result field and logs it. Only the Review fix turn
+	// sets it: it is the one fix prompt that orders edits before verification.
+	ReportBlockedVerification bool
 }
 
 type commitSummary struct {
@@ -58,10 +61,43 @@ const (
 const fixerRemovalRule = `
 
 Removal-first rule:
-- When a problem can be solved by removing a code path that is not strictly required to satisfy the intent - an extra acceptance or matching branch, a fallback, an alias, a second definition of something the code already defines once, or handling for an input nobody intends - fix it by removing that path, not by validating, hardening, or documenting it. Judge what the intent strictly requires against the User intent section when present, otherwise against the change's own stated purpose. Removal is the smallest fix for such a path: hardening it leaves the unrequired path in place for the next review to find another hole in.`
+- When a problem can be solved by removing a code path that is not strictly required to satisfy the intent - an extra acceptance or matching branch, a fallback, an alias, a second definition of something the code already defines once, or handling for an input nobody intends - fix it by removing that path, not by validating, hardening, or documenting it. Judge what the intent strictly requires against the User intent section when present, otherwise against the change's own stated purpose. Later recorded human fix decisions supersede conflicting original intent. Removal is the smallest fix for such a path: hardening it leaves the unrequired path in place for the next review to find another hole in.`
 
+// fixerPrompt wraps every shared fix-turn prompt with the two rules that apply
+// to all of them: the removal-first rule and the limit on independently
+// initiated memory-file edits. Review, Test, Lint, and custom-gate fix turns
+// route through executeFixMode, and the Lint agent pass and the CI repair wrap
+// their prompts the same way, so this is the insertion point for fix-turn rules.
 func fixerPrompt(prompt string) string {
-	return prompt + fixerRemovalRule
+	return prompt + fixerRemovalRule + agent.MemoryFilesRule
+}
+
+const (
+	commitSubjectLimit      = 72
+	minFixSummaryBudget     = 20
+	fixSummaryBudgetProbe   = "x"
+	fixSummaryRuleTemplate  = "- The summary must be one concise sentence fragment suitable for a git commit subject.\n- Keep the summary under 10 words and at most %d characters: the commit subject adds a prefix and must stay within %d characters."
+	fixSummaryRuleUnbounded = "- The summary must be one concise sentence fragment suitable for a git commit subject.\n- Keep the summary under 10 words."
+)
+
+// fixSummaryRules renders the summary rules of a fix prompt, including the
+// character budget the configured commit.fix_message leaves for the summary.
+func fixSummaryRules(sctx *pipeline.StepContext, stepName types.StepName) string {
+	rendered, err := sctx.Config.Commit.RenderFixMessageForBranch(stepName, fixSummaryBudgetProbe, sctx.Run.Branch)
+	if err != nil {
+		return fixSummaryRuleUnbounded
+	}
+	doubled, err := sctx.Config.Commit.RenderFixMessageForBranch(stepName, fixSummaryBudgetProbe+fixSummaryBudgetProbe, sctx.Run.Branch)
+	if err != nil {
+		return fixSummaryRuleUnbounded
+	}
+	occurrences := utf8.RuneCountInString(doubled) - utf8.RuneCountInString(rendered)
+	if occurrences < 1 {
+		return fixSummaryRuleUnbounded
+	}
+	fixed := utf8.RuneCountInString(rendered) - occurrences*len(fixSummaryBudgetProbe)
+	budget := (commitSubjectLimit - fixed) / occurrences
+	return fmt.Sprintf(fixSummaryRuleTemplate, max(budget, minFixSummaryBudget), commitSubjectLimit)
 }
 
 var commitSummarySchema = json.RawMessage(fmt.Sprintf(`{
@@ -71,6 +107,59 @@ var commitSummarySchema = json.RawMessage(fmt.Sprintf(`{
 	},
 	"required": ["summary"]
 }`, config.MaxFixMessageSummaryBytes))
+
+// maxVerificationBlockedBytes bounds the optional verification_blocked field
+// of a fix result. The field only reaches the step log.
+const maxVerificationBlockedBytes = 300
+
+// fixSummarySchema is commitSummarySchema plus the optional verification_blocked
+// field a fixer fills when the tool that would verify its edits is missing. It
+// stays optional so a fixer with nothing to report omits it.
+var fixSummarySchema = json.RawMessage(fmt.Sprintf(`{
+	"type": "object",
+	"properties": {
+		"summary": {"type": "string", "maxLength": %d},
+		"verification_blocked": {"type": "string", "maxLength": %d}
+	},
+	"required": ["summary"]
+}`, config.MaxFixMessageSummaryBytes, maxVerificationBlockedBytes))
+
+// blockedVerification returns the bounded, single-line verification_blocked
+// text of a fix result, or "" when the agent reported none or its output does
+// not parse. A parse failure is not worth failing a committed fix over: the
+// summary extraction already reports unparsable output.
+func blockedVerification(result *agent.Result) string {
+	if result == nil || result.Output == nil {
+		return ""
+	}
+	var parsed struct {
+		VerificationBlocked string `json:"verification_blocked"`
+	}
+	if err := json.Unmarshal(result.Output, &parsed); err != nil {
+		return ""
+	}
+	blocked := strings.Join(strings.Fields(parsed.VerificationBlocked), " ")
+	if len(blocked) > maxVerificationBlockedBytes {
+		blocked = strings.ToValidUTF8(blocked[:maxVerificationBlockedBytes], "")
+	}
+	return blocked
+}
+
+// logBlockedVerification makes a fix round whose verification could not run
+// visible in the step log. A round that produced a commit, whether the
+// pipeline committed the fixer's edits or the fixer ran `git commit` itself, is
+// labelled unverified; a round that changed nothing is labelled distinctly from
+// the ordinary "no agent changes to commit", which reads as "nothing needed
+// fixing".
+func logBlockedVerification(sctx *pipeline.StepContext, blocked string, produced bool) {
+	switch {
+	case blocked == "":
+	case produced:
+		sctx.Log(fmt.Sprintf("fixes committed unverified, verification blocked: %s", blocked))
+	default:
+		sctx.Log(fmt.Sprintf("agent made no edits and reported verification blocked: %s; the findings were not fixed", blocked))
+	}
+}
 
 // hasBlockingFindings returns true if any finding has error or warning severity.
 func hasBlockingFindings(items []Finding) bool {
@@ -110,6 +199,69 @@ func reviewedPathsCoverReviewable(reviewedPaths, reviewablePaths []string) bool 
 	return true
 }
 
+// uncoveredReviewablePaths returns the reviewable paths that no reviewed_paths
+// entry covers, in reviewable order. Out-of-scope entries cannot cover
+// anything, so they are ignored here; the strict
+// reviewedPathsCoverReviewable check still fails the round for them.
+func uncoveredReviewablePaths(reviewedPaths, reviewablePaths []string) []string {
+	covered := make(map[string]bool, len(reviewedPaths))
+	for _, reviewed := range reviewedPaths {
+		covered[normalizeReviewedPath(reviewed)] = true
+	}
+	var missing []string
+	for _, candidate := range reviewablePaths {
+		if !covered[normalizeReviewedPath(candidate)] {
+			missing = append(missing, candidate)
+		}
+	}
+	return missing
+}
+
+// hasInvalidReviewedPath reports whether a coverage record contains an entry
+// that does not normalize to a path at all (empty, whitespace, or "."). Such
+// an entry is invalid coverage evidence: reviewedPathsCoverReviewable fails on
+// it, so the round can only park, and no further review can cure it.
+func hasInvalidReviewedPath(reviewedPaths []string) bool {
+	for _, reviewed := range reviewedPaths {
+		if normalizeReviewedPath(reviewed) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeReviewedPaths unions two coverage records, keeping each path's first
+// spelling and order. It is the deterministic merge behind the focused
+// coverage pass: the round's record is what its turns actually examined
+// together, and the strict coverage check re-runs on the union.
+//
+// An entry that does not normalize to a path is kept, not folded away: it is
+// invalid coverage evidence, and dropping it would let the completion turn
+// launder the invalidity out of the union and certify a record that never had
+// positive coverage. Keeping one such entry makes reviewedPathsCoverReviewable
+// keep failing on the union, so the round parks with it named.
+func mergeReviewedPaths(first, second []string) []string {
+	seen := make(map[string]bool, len(first)+len(second))
+	var merged []string
+	invalidKept := false
+	for _, path := range append(append([]string(nil), first...), second...) {
+		key := normalizeReviewedPath(path)
+		if key == "" {
+			if invalidKept {
+				continue
+			}
+			invalidKept = true
+		} else {
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		merged = append(merged, path)
+	}
+	return merged
+}
+
 // uncoveredReviewMessage names why a clean review round is parked instead of
 // certifying the head: the reviewable files its reviewed_paths did not cover
 // (or the whole set when the field was omitted), and any path it claimed that
@@ -126,7 +278,11 @@ func uncoveredReviewMessage(reviewedPaths, reviewablePaths []string) string {
 	var outOfScope []string
 	for _, reviewed := range reviewedPaths {
 		normalized := normalizeReviewedPath(reviewed)
-		if normalized == "" || !allowed[normalized] {
+		if normalized == "" {
+			outOfScope = append(outOfScope, `""`)
+			continue
+		}
+		if !allowed[normalized] {
 			outOfScope = append(outOfScope, reviewed)
 			continue
 		}
@@ -285,6 +441,25 @@ func commitPipelineCorrectionWithCleanup(
 	return commitErr
 }
 
+// withCommitTrailers appends commit.trailers rendered for producer. Changes not
+// attributable to a single invocation get none rather than a guessed agent.
+func withCommitTrailers(sctx *pipeline.StepContext, message string, producer *agent.Result) (string, error) {
+	if producer == nil || len(sctx.Config.Commit.Trailers) == 0 {
+		return message, nil
+	}
+	// A fallback chain reports the agent that actually ran in Provider; a bare
+	// adapter leaves it empty, and then the step agent is the one that ran.
+	agentName := producer.Provider
+	if agentName == "" && sctx.Agent != nil {
+		agentName = sctx.Agent.Name()
+	}
+	trailers, err := sctx.Config.Commit.RenderTrailers(config.TrailerData{Agent: agentName, Model: producer.Model})
+	if err != nil {
+		return "", err
+	}
+	return message + "\n\n" + strings.Join(trailers, "\n"), nil
+}
+
 // stagedChangesPresent is the handoff between catch-all staging and commit.
 // Worktree status can become stale when an agent completes a rebase itself, or
 // can report dirt that `git add -A` cannot put in the superproject index. Only
@@ -298,13 +473,21 @@ func stagedChangesPresent(gitRun gitRunner) (bool, error) {
 }
 
 func commitAgentFixes(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string) error {
-	_, err := commitAgentFixesWithResult(sctx, stepName, summary, fallbackSummary)
+	_, err := commitAgentFixesWithResult(sctx, stepName, summary, fallbackSummary, nil)
 	return err
 }
 
-func commitAgentFixesWithResult(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string) (bool, error) {
+// commitAgentFixesWithResult commits the worktree changes left by producer, the
+// agent invocation that made them. A nil producer commits without trailers.
+func commitAgentFixesWithResult(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string, producer *agent.Result) (bool, error) {
 	ctx := sctx.Ctx
 	if err := assertPipelineHeadContinuity(sctx, stepName); err != nil {
+		return false, err
+	}
+	render := func() (string, error) {
+		return renderFixCommitMessage(sctx, stepName, summary, fallbackSummary, producer)
+	}
+	if err := conformAgentCommits(sctx, stepName, render); err != nil {
 		return false, err
 	}
 	status, err := git.Run(ctx, sctx.WorkDir, "status", "--porcelain")
@@ -319,15 +502,9 @@ func commitAgentFixesWithResult(sctx *pipeline.StepContext, stepName types.StepN
 		}
 		return false, recordAgentFixHead(sctx, stepName, headSHA)
 	}
-	if summary == "" {
-		summary = fallbackSummary
-	}
-	if summary == "" {
-		summary = "apply fixes"
-	}
-	commitMessage, err := sctx.Config.Commit.RenderFixMessageForBranch(stepName, summary, sctx.Run.Branch)
+	commitMessage, err := render()
 	if err != nil {
-		return false, fmt.Errorf("render %s fix commit message: %w", stepName, err)
+		return false, err
 	}
 	if err := stagePipelineChanges(sctx); err != nil {
 		return false, fmt.Errorf("stage %s changes: %w", stepName, err)
@@ -354,6 +531,27 @@ func commitAgentFixesWithResult(sctx *pipeline.StepContext, stepName types.StepN
 		return false, err
 	}
 	return headSHA != headBeforeCommit, nil
+}
+
+// renderFixCommitMessage renders the commit.fix_message subject and the
+// commit.trailers for producer, the single message every pipeline-published fix
+// commit carries whether the pipeline or the agent created it.
+func renderFixCommitMessage(sctx *pipeline.StepContext, stepName types.StepName, summary, fallbackSummary string, producer *agent.Result) (string, error) {
+	if summary == "" {
+		summary = fallbackSummary
+	}
+	if summary == "" {
+		summary = "apply fixes"
+	}
+	message, err := sctx.Config.Commit.RenderFixMessageForBranch(stepName, summary, sctx.Run.Branch)
+	if err != nil {
+		return "", fmt.Errorf("render %s fix commit message: %w", stepName, err)
+	}
+	message, err = withCommitTrailers(sctx, message, producer)
+	if err != nil {
+		return "", fmt.Errorf("render %s fix commit trailers: %w", stepName, err)
+	}
+	return message, nil
 }
 
 func recordAgentFixHead(sctx *pipeline.StepContext, stepName types.StepName, headSHA string) error {
@@ -420,24 +618,34 @@ func executeFixMode(sctx *pipeline.StepContext, stepName types.StepName, opts fi
 	if purpose == "" {
 		purpose = string(stepName) + "-fix"
 	}
+	schema := commitSummarySchema
+	if opts.ReportBlockedVerification {
+		schema = fixSummarySchema
+	}
 	runOpts := agent.RunOpts{
 		Prompt:     fixerPrompt(opts.Prompt),
 		CWD:        sctx.WorkDir,
-		JSONSchema: commitSummarySchema,
+		JSONSchema: schema,
 		OnChunk:    sctx.LogChunk,
 		Purpose:    purpose,
 		Workload:   opts.Workload,
 	}
-	var result *agent.Result
+	// The fixer may commit its own work and leave a clean worktree, which
+	// commitAgentFixesWithResult reports as "not committed". HEAD movement is
+	// what tells that round apart from one that made no edits.
 	var err error
+	headBeforeAgent := ""
+	if opts.ReportBlockedVerification {
+		headBeforeAgent, err = git.HeadSHA(sctx.Ctx, sctx.WorkDir)
+		if err != nil {
+			return "", fmt.Errorf("resolve head before %s fix: %w", stepName, err)
+		}
+	}
+	var result *agent.Result
 	if opts.RunAgent != nil {
 		result, err = opts.RunAgent(runOpts)
 	} else {
-		agentCtx := sctx.Ctx
-		if opts.AgentContext != nil {
-			agentCtx = opts.AgentContext
-		}
-		result, err = sctx.RunAgentSessionContext(agentCtx, opts.SessionRole, runOpts)
+		result, err = sctx.RunAgentSessionContext(sctx.Ctx, opts.SessionRole, runOpts)
 	}
 	if err != nil {
 		if opts.ErrorPrefix == "" {
@@ -457,9 +665,16 @@ func executeFixMode(sctx *pipeline.StepContext, stepName types.StepName, opts fi
 		}
 		sctx.Log(fmt.Sprintf("warning: could not parse fix summary: %v", err))
 	}
-	committed, err := commitAgentFixesWithResult(sctx, stepName, summary, opts.FallbackSummary)
+	committed, err := commitAgentFixesWithResult(sctx, stepName, summary, opts.FallbackSummary, result)
 	if err != nil {
 		return "", err
+	}
+	if opts.ReportBlockedVerification {
+		headAfterAgent, err := git.HeadSHA(sctx.Ctx, sctx.WorkDir)
+		if err != nil {
+			return "", fmt.Errorf("resolve head after %s fix: %w", stepName, err)
+		}
+		logBlockedVerification(sctx, blockedVerification(result), committed || headAfterAgent != headBeforeAgent)
 	}
 	return fixResultSummary(committed), nil
 }

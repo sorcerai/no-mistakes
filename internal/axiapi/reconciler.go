@@ -92,7 +92,7 @@ func (s *IPCRunStateSource) call(ctx context.Context, method string, params, res
 	if deadline, ok := ctx.Deadline(); ok {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return ctx.Err()
+			return deadlinePassedErr(ctx)
 		}
 		if remaining < timeout {
 			timeout = remaining
@@ -115,7 +115,7 @@ func (s *IPCRunStateSource) probeHealth(ctx context.Context) error {
 	if deadline, ok := ctx.Deadline(); ok {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return ctx.Err()
+			return deadlinePassedErr(ctx)
 		}
 		if remaining < timeout {
 			timeout = remaining
@@ -129,6 +129,18 @@ func (s *IPCRunStateSource) probeHealth(ctx context.Context) error {
 		return fmt.Errorf("daemon health status %q", result.Status)
 	}
 	return nil
+}
+
+// deadlinePassedErr reports a context whose deadline has already passed. Its
+// timer may not have fired yet, so ctx.Err() can still be nil; returning that
+// would read as a successful call with an empty result, which Reconcile turns
+// into a nil run and the drive loop into "run not found" instead of an elapsed
+// --wait.
+func deadlinePassedErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return context.DeadlineExceeded
 }
 
 // RunReconciler is the sole owner of event-driven run-state refresh policy.

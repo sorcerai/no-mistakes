@@ -7,13 +7,30 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/kunchenguid/no-mistakes/internal/git"
 )
 
 // Ambient GIT_CONFIG_* injection from agent harnesses would leak into every
 // git call these tests make, so drop it for the package.
 func TestMain(m *testing.M) {
 	os.Unsetenv("GIT_CONFIG_COUNT")
-	os.Exit(m.Run())
+	// Fixtures must not depend on the machine's system git config: some
+	// distributions ship safe.bareRepository=explicit there, which refuses
+	// the in-directory use of the bare fixture repositories these tests
+	// create. Mirrors internal/git's TestMain.
+	os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	// Fixtures must not inherit the developer's global git config: a
+	// commit.gpgsign=true there makes every fixture commit ask gpg to sign.
+	globalConfigDir, err := os.MkdirTemp("", "no-mistakes-evidence-tests-")
+	if err != nil {
+		panic(err)
+	}
+	globalConfig := filepath.Join(globalConfigDir, "gitconfig")
+	os.Setenv("GIT_CONFIG_GLOBAL", globalConfig)
+	code := m.Run()
+	os.RemoveAll(globalConfigDir)
+	os.Exit(code)
 }
 
 func runGit(t *testing.T, dir string, args ...string) string {
@@ -366,5 +383,197 @@ func TestPublish_ReportsPublishedFilesRelativeToTheSourceDirectory(t *testing.T)
 	}
 	if result.Dir != ".no-mistakes/evidence/fm/add-login" {
 		t.Errorf("dir = %q", result.Dir)
+	}
+}
+
+// TestPublish_ExcludedDirectoryIsNeverCollected covers the boundary the review
+// conversation depends on. Its files live in the run's evidence directory - the
+// PR step's `ExcludeDirs` names them - but they are NOT test evidence: publishing
+// them would put the operator's questions and answers on the orphan branch
+// permanently, with none of the bounding the deliberate PR-body rendering
+// applies.
+//
+// The exclusion has to skip the directory WHOLE, not filter its files out at the
+// end, because an excluded file must not count against the publication budgets
+// either. So this also writes an oversized excluded file: it would fail the
+// whole publish if the walk still looked at it, taking the real evidence down
+// with it.
+func TestPublish_ExcludedDirectoryIsNeverCollected(t *testing.T) {
+	remote, work := newRepoWithRemote(t)
+	source := writeEvidence(t, t.TempDir(), map[string]string{
+		"checkout.png":            "\x89PNG binary bytes\x00\x01",
+		"review/questions.ndjson": `{"id":"q1","question":"is this intended?"}`,
+		"review/answers.ndjson":   `{"id":"q1","answer":"no","answered_by":"captain"}`,
+	})
+	big := filepath.Join(source, "review", "huge.ndjson")
+	if err := os.WriteFile(big, make([]byte, maxFileBytes+1), 0o644); err != nil {
+		t.Fatalf("write oversized excluded file: %v", err)
+	}
+
+	req := baseRequest(remote, work, source)
+	req.ExcludeDirs = []string{"review"}
+	result, err := Publish(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if got, want := strings.Join(result.Files, ","), "checkout.png"; got != want {
+		t.Fatalf("files = %q, want only %q", got, want)
+	}
+	// Nothing from the excluded directory reached the branch, under any name.
+	tree := runGit(t, remote, "ls-tree", "-r", "--name-only", "refs/heads/"+result.Branch)
+	for _, unwanted := range []string{"review/", "questions.ndjson", "answers.ndjson", "huge.ndjson"} {
+		if strings.Contains(tree, unwanted) {
+			t.Fatalf("published tree contains %q:\n%s", unwanted, tree)
+		}
+	}
+}
+
+// With the conversation the only content there is nothing to publish, and that
+// must be "no publication" rather than an empty commit on the branch.
+func TestPublish_ExcludedDirectoryAlonePublishesNothing(t *testing.T) {
+	remote, work := newRepoWithRemote(t)
+	source := writeEvidence(t, t.TempDir(), map[string]string{
+		"review/questions.ndjson": `{"id":"q1","question":"is this intended?"}`,
+	})
+
+	req := baseRequest(remote, work, source)
+	req.ExcludeDirs = []string{"review"}
+	result, err := Publish(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if result != nil {
+		t.Fatalf("an excluded-only source produced a publication: %+v", result)
+	}
+	if refs := runGit(t, remote, "for-each-ref", "--format=%(refname)"); refs != "refs/heads/main" {
+		t.Fatalf("remote refs changed: %q", refs)
+	}
+}
+
+// Captured command output carries absolute paths under the operator's home, so
+// a text file gets the same home-directory redaction the PR body gets before it
+// reaches the branch. A binary artifact and the local file are left as written.
+// Each binary fixture trips exactly one of the two binary checks, so removing
+// either check fails this test.
+func TestPublish_RedactsHomePathsInTextEvidence(t *testing.T) {
+	remote, work := newRepoWithRemote(t)
+	binaries := map[string]string{
+		"nul-byte.bin": "valid utf-8 /home/alice/shot\x00 with a nul",
+		"invalid.bin":  "\x89PNG /home/alice/shot without a nul",
+	}
+	const text = "ran /home/alice/project/bin/tool\nwrote /Users/alice/out.json\n"
+	source := writeEvidence(t, t.TempDir(), map[string]string{
+		"nul-byte.bin": binaries["nul-byte.bin"],
+		"invalid.bin":  binaries["invalid.bin"],
+		"logs/run.txt": text,
+	})
+
+	result, err := Publish(context.Background(), baseRequest(remote, work, source))
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	prefix := result.CommitSHA + ":.no-mistakes/evidence/fm/add-login/"
+	got := runGit(t, remote, "cat-file", "-p", prefix+"logs/run.txt")
+	if want := "ran ~/project/bin/tool\nwrote ~/out.json"; got != want {
+		t.Errorf("published text = %q, want %q", got, want)
+	}
+	for name, binary := range binaries {
+		cmd := exec.Command("git", "cat-file", "blob", prefix+name)
+		cmd.Dir = remote
+		if out, err := cmd.Output(); err != nil || string(out) != binary {
+			t.Errorf("published %s = %q (%v), want it byte for byte", name, out, err)
+		}
+	}
+	if local, err := os.ReadFile(filepath.Join(source, "logs", "run.txt")); err != nil || string(local) != text {
+		t.Errorf("local evidence = %q (%v), want it untouched", local, err)
+	}
+}
+
+func TestPublish_RedactsRunWorktreePathsInTextEvidence(t *testing.T) {
+	remote, work := newRepoWithRemote(t)
+	// An NM_HOME outside the home directory, which home redaction never sees.
+	worktrees := filepath.Join(t.TempDir(), "nm-home", "worktrees")
+	runWorktree := filepath.Join(worktrees, "ab12cd34ef56", "run-1")
+	text := "ran " + runWorktree + "/bin/tool\n" +
+		"cd " + runWorktree + "\n" +
+		"saw " + filepath.Join(worktrees, "0f0f0f0f0f0f", "run-0", "out.log") + "\n" +
+		"listed " + worktrees + " and " + filepath.Join(worktrees, "0f0f0f0f0f0f") + "\n" +
+		"kept " + runWorktree + "-old/x\n"
+	source := writeEvidence(t, t.TempDir(), map[string]string{"logs/run.txt": text})
+
+	req := baseRequest(remote, work, source)
+	req.RunWorktree = runWorktree
+	req.WorktreesRoot = worktrees
+	result, err := Publish(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	got := runGit(t, remote, "cat-file", "-p", result.CommitSHA+":.no-mistakes/evidence/fm/add-login/logs/run.txt")
+	want := "ran {run-worktree}/bin/tool\n" +
+		"cd {run-worktree}\n" +
+		"saw " + filepath.Join("{run-worktree}", "out.log") + "\n" +
+		"listed {worktrees} and {worktrees}\n" +
+		"kept {run-worktree}/x"
+	if got != want {
+		t.Errorf("published text = %q, want %q", got, want)
+	}
+	if local, err := os.ReadFile(filepath.Join(source, "logs", "run.txt")); err != nil || string(local) != text {
+		t.Errorf("local evidence = %q (%v), want it untouched", local, err)
+	}
+}
+
+func TestPublishCommitIdentityBoundAndUnboundContexts(t *testing.T) {
+	for _, mode := range []string{"bound", "configured", "fallback", "invalid bound"} {
+		t.Run(mode, func(t *testing.T) {
+			remote, work := newRepoWithRemote(t)
+			source := writeEvidence(t, t.TempDir(), map[string]string{"proof.txt": "synthetic proof\n"})
+			identity := git.CommitIdentity{AuthorName: "Submitting Author", AuthorEmail: "author@example.test", CommitterName: "Submitting Committer", CommitterEmail: "committer@example.test"}
+			ctx := context.Background()
+			want := "Evidence Test <evidence@example.com> | Evidence Test <evidence@example.com>"
+			switch mode {
+			case "bound":
+				if err := git.CopyLocalUserIdentity(ctx, work, identity); err != nil {
+					t.Fatal(err)
+				}
+				ctx = git.WithCommitIdentity(ctx, identity)
+				want = "Submitting Author <author@example.test> | Submitting Committer <committer@example.test>"
+			case "fallback":
+				runGit(t, work, "config", "--unset", "user.name")
+				runGit(t, work, "config", "--unset", "user.email")
+				want = "no-mistakes <no-mistakes@localhost> | no-mistakes <no-mistakes@localhost>"
+			case "invalid bound":
+				identity.AuthorEmail = ""
+				ctx = git.WithCommitIdentity(ctx, identity)
+			}
+			for _, role := range []string{"AUTHOR", "COMMITTER"} {
+				t.Setenv("GIT_"+role+"_NAME", "Daemon")
+				t.Setenv("GIT_"+role+"_EMAIL", "daemon@example.test")
+			}
+			result, err := Publish(ctx, baseRequest(remote, work, source))
+			if mode == "invalid bound" {
+				if err == nil {
+					t.Fatalf("invalid bound identity published: %+v", result)
+				}
+				runGitFails(t, remote, "rev-parse", "--verify", "refs/heads/"+DefaultBranch)
+				return
+			}
+			if err != nil || result == nil {
+				t.Fatalf("publish: %+v, %v", result, err)
+			}
+			if got := runGit(t, remote, "show", "-s", "--format=%an <%ae> | %cn <%ce>", result.CommitSHA); got != want {
+				t.Fatalf("evidence identity = %q, want %q", got, want)
+			}
+			writeEvidence(t, source, map[string]string{"proof.txt": "second synthetic proof\n"})
+			next, err := Publish(ctx, baseRequest(remote, work, source))
+			if err != nil || next == nil {
+				t.Fatalf("append evidence: %+v, %v", next, err)
+			}
+			if got := runGit(t, remote, "show", "-s", "--format=%an <%ae> | %cn <%ce>", next.CommitSHA); got != want {
+				t.Fatalf("appended evidence identity = %q, want %q", got, want)
+			}
+			if got := runGit(t, remote, "rev-parse", next.CommitSHA+"^"); got != result.CommitSHA {
+				t.Fatalf("appended evidence parent = %q, want %q", got, result.CommitSHA)
+			}
+		})
 	}
 }

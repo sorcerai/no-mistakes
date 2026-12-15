@@ -106,6 +106,10 @@ type testingSummaryOptions struct {
 	// uploaded at PR render time. Nil means nothing was uploaded; the renderer
 	// then keeps today's local-path or commit-pinned link.
 	attachments map[string]string
+	// evidenceLinkBase is test.evidence.link_base_url, already normalized.
+	// Empty keeps local evidence files cited as local paths; set, every such
+	// citation is a link (evidence_links.go, the one owner of that rendering).
+	evidenceLinkBase string
 }
 
 // BuildPipelineSummary produces a deterministic markdown section from step results and rounds.
@@ -146,7 +150,7 @@ func buildPipelineSummaryFor(steps []*db.StepResult, rounds map[string][]*db.Ste
 			// worth holding: it survives any future reordering of this section
 			// and is what the regression asserts. The real attestation is
 			// emitted separately by buildPipelineAttestation and is untouched.
-			detailBlocks = append(detailBlocks, neutralizeAttestationMarkers(detail))
+			detailBlocks = append(detailBlocks, neutralizeAttestationMarkers(provider, detail))
 		}
 	}
 
@@ -203,9 +207,11 @@ func newPipelineAttestation(steps []*db.StepResult, rounds map[string][]*db.Step
 			Status: sr.Status,
 		}
 		if sr.StepName == types.StepTest && sr.OverrideReason != nil {
-			item.OverrideReason = strings.TrimSpace(*sr.OverrideReason)
+			// Free text: JSON would write a control byte as \u00XX, which the
+			// publication boundary rewrites into a form that is not valid JSON.
+			item.OverrideReason = neutralizePRControls(strings.TrimSpace(*sr.OverrideReason))
 			if item.OverrideReason != "" {
-				attestation.AllowTestCommandOverride = strings.TrimSpace(policy.AllowTestCommandOverride)
+				attestation.AllowTestCommandOverride = neutralizePRControls(strings.TrimSpace(policy.AllowTestCommandOverride))
 			}
 		}
 		attestation.Steps = append(attestation.Steps, item)
@@ -347,19 +353,21 @@ func BuildTestingSummaryForPR(steps []*db.StepResult, rounds map[string][]*db.St
 }
 
 func BuildTestingSummaryForPRWithProvider(steps []*db.StepResult, rounds map[string][]*db.StepRound, upstreamURL, ref, repoRoot, evidenceRoot string, links *evidenceLinks, provider scm.Provider) string {
-	return buildPRTestingSummary(steps, rounds, upstreamURL, ref, repoRoot, evidenceRoot, links, provider, nil)
+	return buildPRTestingSummary(steps, rounds, upstreamURL, ref, repoRoot, evidenceRoot, links, provider, nil, true, "")
 }
 
-func buildPRTestingSummary(steps []*db.StepResult, rounds map[string][]*db.StepRound, upstreamURL, ref, repoRoot, evidenceRoot string, links *evidenceLinks, provider scm.Provider, attachments map[string]string) string {
+func buildPRTestingSummary(steps []*db.StepResult, rounds map[string][]*db.StepRound, upstreamURL, ref, repoRoot, evidenceRoot string, links *evidenceLinks, provider scm.Provider, attachments map[string]string, compact bool, evidenceLinkBase string) string {
 	opts := testingSummaryOptionsForGitHub(upstreamURL, ref)
 	opts.flavor = prBodyFlavorFor(provider)
-	opts.compactArtifacts = true
-	opts.summaryParagraph = true
-	opts.omitOutcome = true
+	opts.compactArtifacts = compact
+	opts.summaryParagraph = compact
+	opts.omitOutcome = compact
+	opts.includeTestedDetails = !compact
 	opts.repoRoot = repoRoot
 	opts.evidenceRoot = evidenceRoot
 	opts.evidence = links
 	opts.attachments = attachments
+	opts.evidenceLinkBase = evidenceLinkBase
 	return buildTestingSummary(steps, rounds, opts)
 }
 
@@ -405,7 +413,7 @@ func buildTestingSummary(steps []*db.StepResult, rounds map[string][]*db.StepRou
 			b.WriteString(liveValidation)
 			b.WriteString("\n")
 		}
-		if table := renderScenarioTable(scenarios, opts.flavor); table != "" {
+		if table := renderScenarioTable(scenarios, opts); table != "" {
 			b.WriteString("\n")
 			b.WriteString(table)
 			b.WriteString("\n")
@@ -423,12 +431,18 @@ func buildTestingSummary(steps []*db.StepResult, rounds map[string][]*db.StepRou
 		}
 		renderState := testingArtifactRenderState{remainingEmbeddedBytes: maxEmbeddedArtifactsTotalBytes}
 		previousArtifact := ""
+		previousAttachment := false
 		for _, artifact := range artifacts {
 			rendered := renderTestingArtifact(artifact, opts, &renderState)
 			if rendered == "" {
 				continue
 			}
+			// GitHub plays a bare uploaded video URL inline only when it is
+			// a paragraph by itself, so attachment blocks get blank lines.
+			attachment := opts.attachmentURL(artifact) != ""
 			if needsArtifactBlockSeparator(previousArtifact, rendered) {
+				b.WriteString("\n")
+			} else if (attachment || previousAttachment) && !strings.HasSuffix(b.String(), "\n\n") {
 				b.WriteString("\n")
 			}
 			b.WriteString(rendered)
@@ -436,10 +450,14 @@ func buildTestingSummary(steps []*db.StepResult, rounds map[string][]*db.StepRou
 				b.WriteString("\n")
 			}
 			previousArtifact = rendered
+			previousAttachment = attachment
 		}
 		if outcome := buildTestingOutcomeLine(line, stepRounds); shouldRenderTestingOutcome(opts, wroteSummary, outcome) {
-			b.WriteString("- ")
-			b.WriteString(outcome)
+			outcomeLine := "- " + outcome
+			if needsArtifactBlockSeparator(previousArtifact, outcomeLine) || previousAttachment {
+				b.WriteString("\n")
+			}
+			b.WriteString(outcomeLine)
 			b.WriteString("\n")
 		}
 
@@ -450,13 +468,9 @@ func buildTestingSummary(steps []*db.StepResult, rounds map[string][]*db.StepRou
 }
 
 func needsArtifactBlockSeparator(previous, current string) bool {
-	previous = strings.TrimSpace(previous)
-	current = strings.TrimSpace(current)
-	previousIsDetails := strings.HasPrefix(previous, "<details>")
-	currentIsDetails := strings.HasPrefix(current, "<details>")
-	previousIsBullet := strings.HasPrefix(previous, "- Evidence:")
-	currentIsBullet := strings.HasPrefix(current, "- Evidence:")
-	return previousIsDetails && currentIsBullet || previousIsBullet && currentIsDetails
+	previousEndsDetails := strings.HasSuffix(strings.TrimSpace(previous), "</details>")
+	currentStartsDetails := strings.HasPrefix(strings.TrimSpace(current), "<details>")
+	return previousEndsDetails != currentStartsDetails
 }
 
 func shouldRenderTestingOutcome(opts testingSummaryOptions, wroteSummary bool, outcome string) bool {
@@ -694,19 +708,34 @@ func renderTestingArtifact(artifact types.TestArtifact, opts testingSummaryOptio
 	}
 
 	var b strings.Builder
-	if target != "" && isImageArtifact(artifact.Kind, target) {
+	// Keep an inspectable source before any preview, which may be truncated.
+	link := artifact.URL
+	if link == "" {
+		link = artifactLinkTargetForPath(artifact, opts)
+	}
+	if link == "" {
+		link = opts.attachmentURL(artifact)
+	}
+	if link != "" {
+		b.WriteString(fmt.Sprintf("- Evidence: [%s](%s)\n\n", html.EscapeString(label), link))
+	}
+	if attachment := opts.attachmentURL(artifact); attachment != "" {
+		b.WriteString(renderAttachmentMarkdown(artifact, attachment, label))
+	} else if target != "" && isImageArtifact(artifact.Kind, target) {
 		b.WriteString(fmt.Sprintf("**%s**\n\n![%s](%s)\n", html.EscapeString(label), markdownAltText(label), target))
 	} else if target != "" && isVideoArtifact(artifact.Kind, target) {
 		if opts.flavor == prBodyMarkdown {
-			b.WriteString(fmt.Sprintf("- Evidence: [%s](%s)\n", html.EscapeString(label), target))
+			if link == "" {
+				b.WriteString(fmt.Sprintf("- Evidence: [%s](%s)\n", html.EscapeString(label), target))
+			}
 		} else {
 			b.WriteString(fmt.Sprintf("**%s**\n\n<video src=\"%s\" controls></video>\n", html.EscapeString(label), html.EscapeString(target)))
 		}
-	} else if !hasFile {
+	} else if link == "" && (!hasFile || evidenceFileURL(opts.evidenceLinkBase, opts.evidenceRoot, localPath) != "") {
 		if target != "" {
 			b.WriteString(fmt.Sprintf("- Evidence: [%s](%s)\n", html.EscapeString(label), target))
 		} else if localPath != "" {
-			b.WriteString(renderLocalArtifactLine(label, localPath, opts.flavor))
+			b.WriteString(renderLocalArtifactLine(label, localPath, opts))
 		}
 	}
 	if descriptionLine != "" {
@@ -753,7 +782,7 @@ func renderCompactTestingArtifact(artifact types.TestArtifact, opts testingSumma
 		if target != "" {
 			return fmt.Sprintf("- Evidence: [%s](%s)\n", html.EscapeString(label), target)
 		}
-		return renderLocalArtifactLine(label, localPath, opts.flavor)
+		return renderLocalArtifactLine(label, localPath, opts)
 	}
 
 	fenceBody, descriptionLine := caption, ""
@@ -764,8 +793,8 @@ func renderCompactTestingArtifact(artifact types.TestArtifact, opts testingSumma
 	var inner strings.Builder
 	if target != "" {
 		inner.WriteString(fmt.Sprintf("Source: [%s](%s)\n\n", html.EscapeString(label), target))
-	} else if attachment == "" && !hasFile && localPath != "" {
-		inner.WriteString(renderLocalArtifactReference("Source", label, localPath, opts.flavor))
+	} else if attachment == "" && localPath != "" && (!hasFile || evidenceFileURL(opts.evidenceLinkBase, opts.evidenceRoot, localPath) != "") {
+		inner.WriteString(renderLocalArtifactReference("Source", label, localPath, opts))
 		inner.WriteString("\n")
 	}
 	if descriptionLine != "" {
@@ -856,7 +885,7 @@ func readEmbeddedArtifactText(fsPath string) (string, error) {
 		if err != nil || !looksLikeTextArtifact(data) {
 			return "", err
 		}
-		return string(data), nil
+		return neutralizePRControls(string(data)), nil
 	}
 
 	file, err := os.Open(fsPath)
@@ -881,7 +910,7 @@ func readEmbeddedArtifactText(fsPath string) (string, error) {
 		return "", nil
 	}
 	omitted := info.Size() - int64(len(head)+len(tail))
-	return string(head) + fmt.Sprintf("\n\n... [%d bytes truncated] ...\n\n", omitted) + string(tail), nil
+	return neutralizePRControls(string(head) + fmt.Sprintf("\n\n... [%d bytes truncated] ...\n\n", omitted) + string(tail)), nil
 }
 
 func looksLikeTextArtifact(data []byte) bool {
@@ -1053,13 +1082,19 @@ func sameVolume(a, b string) bool {
 	return strings.EqualFold(filepath.VolumeName(a), filepath.VolumeName(b)) || filepath.VolumeName(a) == "" || filepath.VolumeName(b) == ""
 }
 
-func renderLocalArtifactLine(label, localPath string, flavor prBodyFlavor) string {
-	return renderLocalArtifactReference("- Evidence", label, localPath, flavor)
+func renderLocalArtifactLine(label, localPath string, opts testingSummaryOptions) string {
+	return renderLocalArtifactReference("- Evidence", label, localPath, opts)
 }
 
-func renderLocalArtifactReference(prefix, label, localPath string, flavor prBodyFlavor) string {
+// renderLocalArtifactReference cites an evidence file that has no published
+// or uploaded copy. With test.evidence.link_base_url set it is a link the
+// reviewer can open (evidence_links.go); otherwise it is the local path.
+func renderLocalArtifactReference(prefix, label, localPath string, opts testingSummaryOptions) string {
+	if link := renderEvidenceFileLink(opts.evidenceLinkBase, opts.evidenceRoot, localPath, label); link != "" {
+		return fmt.Sprintf("%s: %s\n", prefix, link)
+	}
 	path := "<code>" + html.EscapeString(localPath) + "</code>"
-	if flavor == prBodyMarkdown {
+	if opts.flavor == prBodyMarkdown {
 		path = "`" + localPath + "`"
 	}
 	return fmt.Sprintf("%s: %s (local file: %s)\n", prefix, html.EscapeString(label), path)
@@ -1413,7 +1448,10 @@ func buildFixResultText(rounds []*db.StepRound) string {
 // mentally replaying rounds.
 func buildStepDetails(summaryLine string, sr *db.StepResult, rounds []*db.StepRound, flavor prBodyFlavor) string {
 	var inner strings.Builder
-	if len(rounds) == 0 {
+	// A skipped step whose rounds recorded no findings never checked
+	// anything, so "No issues found" under a "skipped" summary would
+	// claim a pass.
+	if len(rounds) == 0 || (sr.Status == types.StepStatusSkipped && !roundsHaveFindings(rounds)) {
 		writeStepStatusDetail(&inner, sr, flavor)
 		return foldPRBlock(summaryLine, inner.String(), flavor)
 	}
@@ -1572,7 +1610,7 @@ func writeTestedDetails(b *strings.Builder, sr *db.StepResult, findings *types.F
 		b.WriteString(line)
 		b.WriteString("\n")
 	}
-	if table := renderScenarioTable(findings.Scenarios, flavor); table != "" {
+	if table := renderScenarioTable(findings.Scenarios, testingSummaryOptions{flavor: flavor}); table != "" {
 		b.WriteString("\n")
 		b.WriteString(table)
 		b.WriteString("\n")
@@ -1631,9 +1669,21 @@ func escapePipelineFoldMarkers(s string) string {
 // neutralizeAttestationMarkers breaks every attestation comment prefix in
 // agent-authored PR-body prose so only the pipeline-authored marker in the
 // Pipeline section stays parseable by the compliance check, which binds the
-// first marker in the body to the PR head.
-func neutralizeAttestationMarkers(s string) string {
-	return strings.ReplaceAll(s, pipelineAttestationCommentPrefix, escapedPipelineAttestationCommentPrefix)
+// first marker in the body to the PR head. It also breaks copied PR-appendix
+// ownership markers (e.g. Testing evidence quoting a templated body): a raw
+// pair in an ordinary body makes every later restamp refuse it as ambiguous.
+// And it neutralizes closing references in the provider's own grammar
+// (closingGrammarFor), since every PR-body site that generates text passes
+// through here - the grammar has to travel with the text, because GitLab
+// resolves a reference inside a code block where GitHub does not.
+//
+// Control characters are cleaned first: the publication boundary strips them
+// again, and a terminal escape hidden inside a marker or closing keyword would
+// otherwise hide it from these escapes and become live once it is removed.
+func neutralizeAttestationMarkers(provider scm.Provider, s string) string {
+	s = neutralizePRControls(s)
+	escaped := escapePRAppendixMarkers(strings.ReplaceAll(s, pipelineAttestationCommentPrefix, escapedPipelineAttestationCommentPrefix))
+	return closingGrammarFor(provider).neutralize(escaped)
 }
 
 func writeStepStatusDetail(b *strings.Builder, sr *db.StepResult, flavor prBodyFlavor) {
@@ -1728,6 +1778,8 @@ func severityEmoji(severity string) string {
 
 func stepDisplayName(name types.StepName) string {
 	switch name {
+	case types.StepIntent:
+		return "Intent"
 	case types.StepRebase:
 		return "Rebase"
 	case types.StepReview:

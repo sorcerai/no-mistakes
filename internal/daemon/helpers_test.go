@@ -18,13 +18,31 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/paths"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/types"
+	"github.com/kunchenguid/no-mistakes/internal/winproc"
 )
 
 func TestMain(m *testing.M) {
 	switch os.Getenv("NM_DAEMON_HELPER_PROCESS") {
+	case "integration-remote":
+		p := paths.WithRoot(os.Getenv("NM_HOME"))
+		database, err := db.Open(p.DB())
+		if err == nil {
+			err = RunWithOptions(p, database, func() []pipeline.Step {
+				return integrationRecoverySteps()
+			})
+			_ = database.Close()
+		}
+		if err != nil {
+			_, _ = os.Stderr.WriteString(err.Error() + "\n")
+			os.Exit(2)
+		}
+		os.Exit(0)
 	case "1":
 		if capturePath := os.Getenv("NM_CAPTURE_NM_HOME_FILE"); capturePath != "" {
-			_ = os.WriteFile(capturePath, []byte(os.Getenv("NM_HOME")), 0o644)
+			// Atomic rename so a poller that treats "file exists" as "content
+			// ready" cannot observe the empty create-before-write window that
+			// os.WriteFile leaves open (TestStartDetachedDaemonUsesProvidedRootViaNMHome).
+			_ = writeFileAtomic(capturePath, []byte(os.Getenv("NM_HOME")), 0o644)
 		}
 		// Stay alive long enough for tests with a synthetic health transition
 		// to distinguish launch from readiness. The production exit regression
@@ -42,11 +60,43 @@ func TestMain(m *testing.M) {
 			os.Exit(2)
 		}
 		os.Exit(0)
+	case "restartable":
+		// RunRestartable as `daemon run` calls it: a scheduled restart
+		// executes this test binary again with the same environment.
+		if err := RunRestartable(); err != nil {
+			_, _ = os.Stderr.WriteString(err.Error() + "\n")
+			os.Exit(2)
+		}
+		os.Exit(0)
 	case "bootstrap-sink":
 		if err := RunBootstrapLogSink(); err != nil {
 			_, _ = os.Stderr.WriteString(err.Error() + "\n")
 			os.Exit(2)
 		}
+		os.Exit(0)
+	case "run-stdio":
+		// The run_stdio tests start this with prepared standard handles and
+		// look for each marker where daemon run's output must land.
+		if err := PrepareRunStdio(); err != nil {
+			os.Exit(3)
+		}
+		_, _ = os.Stdout.WriteString("stdout-marker\n")
+		_, _ = os.Stderr.WriteString("stderr-marker\n")
+		println("runtime-stderr-marker") // the runtime's own stderr handle, as crash output uses
+		exe, err := os.Executable()
+		if err != nil {
+			os.Exit(4)
+		}
+		child := exec.Command(exe)
+		child.Env = upsertEnv(os.Environ(), "NM_DAEMON_HELPER_PROCESS", "stderr-marker")
+		child.Stderr = os.Stderr // as the bootstrap log-sink inherits it
+		winproc.Harden(child)
+		if err := child.Run(); err != nil {
+			os.Exit(5)
+		}
+		os.Exit(0)
+	case "stderr-marker":
+		_, _ = os.Stderr.WriteString("child-stderr-marker\n")
 		os.Exit(0)
 	case "capture-output":
 		p := paths.WithRoot(os.Getenv("NM_HOME"))
@@ -78,11 +128,28 @@ func TestMain(m *testing.M) {
 	// via GIT_CONFIG_COUNT/KEY_n/VALUE_n; tests that need it re-set it with
 	// t.Setenv (issue #362).
 	os.Unsetenv("GIT_CONFIG_COUNT")
-	os.Exit(m.Run())
+	// Fixtures must not depend on the machine's system git config: some
+	// distributions ship safe.bareRepository=explicit there, which refuses
+	// the in-directory use of the bare fixture repositories these tests
+	// create. Mirrors internal/git's TestMain.
+	os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	// Fixtures must not inherit the developer's global git config: a
+	// commit.gpgsign=true there makes every fixture commit ask gpg to sign.
+	globalConfigDir, err := os.MkdirTemp("", "no-mistakes-daemon-tests-")
+	if err != nil {
+		panic(err)
+	}
+	globalConfig := filepath.Join(globalConfigDir, "gitconfig")
+	os.Setenv("GIT_CONFIG_GLOBAL", globalConfig)
+	code := m.Run()
+	if integrationCLI.dir != "" {
+		os.RemoveAll(integrationCLI.dir)
+	}
+	os.RemoveAll(globalConfigDir)
+	os.Exit(code)
 }
 
-// startTestDaemon starts RunWithResources in a goroutine with a temp root.
-// Returns paths, db, and a cleanup function that stops the daemon.
+// startTestDaemon starts a daemon with a temp root and registers shutdown cleanup.
 func startTestDaemon(t *testing.T) (*paths.Paths, *db.DB) {
 	t.Helper()
 
@@ -104,35 +171,79 @@ func startTestDaemon(t *testing.T) (*paths.Paths, *db.DB) {
 	}
 	t.Cleanup(func() { d.Close() })
 
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- RunWithResources(p, d)
-	}()
+	runTestDaemon(t, p, d, nil, 3*time.Second)
+	return p, d
+}
 
-	// Wait for socket to appear.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(p.Socket()); err == nil {
-			break
+// TestRunTestDaemonStartupError exercises the helper through a failed daemon
+// startup in a child test process, so its fatal diagnostic can be asserted.
+func TestRunTestDaemonStartupError(t *testing.T) {
+	const childEnv = "NM_TEST_DAEMON_STARTUP_ERROR"
+	if os.Getenv(childEnv) == "1" {
+		p := paths.WithRoot(t.TempDir())
+		if err := p.EnsureDirs(); err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(20 * time.Millisecond)
+		if err := os.WriteFile(p.ConfigFile(), []byte("agent: [invalid\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d, err := db.Open(p.DB())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = d.Close() })
+		runTestDaemon(t, p, d, nil, time.Second)
+		t.Fatal("daemon unexpectedly became ready")
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRunTestDaemonStartupError$")
+	cmd.Env = append(os.Environ(), childEnv+"=1")
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("failed startup did not stop the readiness wait: %v", ctx.Err())
+	}
+	if err == nil {
+		t.Fatalf("expected failed daemon startup, got success: %s", output)
+	}
+	if !strings.Contains(string(output), "load config:") {
+		t.Fatalf("startup error was not surfaced: %s", output)
+	}
+}
+
+// runTestDaemon runs RunWithOptions for the rest of the test and returns only
+// once the daemon answers a health probe. Startup recovery (stale runs, orphan
+// processes, orphan worktrees) completes before the IPC socket is bound, so a
+// returned call is a barrier after which recovery results can be asserted, and
+// the registered cleanup can reach a daemon that is still serving. The
+// cleanup asks the daemon to shut down when reachable and waits for
+// RunWithOptions to return. stopWithin only bounds how long a daemon that
+// never exits can stall the test. Register cleanup for resources that must
+// outlive the daemon (d and its root) before calling this.
+func runTestDaemon(t *testing.T, p *paths.Paths, d *db.DB, sf StepFactory, stopWithin time.Duration) {
+	t.Helper()
+
+	stopped := make(chan struct{})
+	exited := make(chan error, 1)
+	go func() {
+		exited <- RunWithOptions(p, d, sf)
+		close(stopped)
+	}()
+
 	t.Cleanup(func() {
-		// Ensure daemon stops.
-		client, err := ipc.Dial(p.Socket())
-		if err == nil {
-			client.Call(ipc.MethodShutdown, &ipc.ShutdownParams{}, nil)
+		if client, err := ipc.Dial(p.Socket()); err == nil {
+			_ = client.Call(ipc.MethodShutdown, &ipc.ShutdownParams{}, nil)
 			client.Close()
 		}
 		select {
-		case <-errCh:
-		case <-time.After(3 * time.Second):
-			t.Error("daemon did not stop within 3s")
+		case <-stopped:
+		case <-time.After(stopWithin):
+			t.Errorf("daemon did not stop within %s", stopWithin)
 		}
 	})
 
-	return p, d
+	waitForDaemonReadyOrExit(t, p, exited)
 }
 
 // --- Mock steps and helpers for RunManager tests ---
@@ -211,35 +322,10 @@ func startTestDaemonWithSteps(t *testing.T, sf StepFactory) (*paths.Paths, *db.D
 	}
 	t.Cleanup(func() { d.Close() })
 
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- RunWithOptions(p, d, sf)
-	}()
-
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(p.Socket()); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	t.Cleanup(func() {
-		client, err := ipc.Dial(p.Socket())
-		if err == nil {
-			client.Call(ipc.MethodShutdown, &ipc.ShutdownParams{}, nil)
-			client.Close()
-		}
-		// A run reaches its terminal DB state before its goroutine finishes git
-		// worktree cleanup. On process-spawn-bound Windows that cleanup can take
-		// longer than three seconds, so give graceful shutdown its own budget.
-		select {
-		case <-errCh:
-		case <-time.After(15 * time.Second):
-			t.Error("daemon did not stop within 15s")
-		}
-	})
-
+	// A run reaches its terminal DB state before its goroutine finishes git
+	// worktree cleanup. On process-spawn-bound Windows that cleanup can take
+	// longer than three seconds, so give graceful shutdown its own budget.
+	runTestDaemon(t, p, d, sf, 15*time.Second)
 	return p, d
 }
 
@@ -292,6 +378,17 @@ func setupTestGitRepo(t *testing.T, p *paths.Paths, d *db.DB, repoID string) (*d
 	_ = ctx
 
 	return repo, headSHA
+}
+
+func commitTrustedRepoConfig(t *testing.T, repo *db.Repo, contents string) string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(repo.WorkingPath, ".no-mistakes.yaml"), []byte(contents), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, repo.WorkingPath, "add", ".no-mistakes.yaml")
+	gitCmd(t, repo.WorkingPath, "commit", "-m", "configure trusted test policy")
+	gitCmd(t, repo.WorkingPath, "push", "gate", "HEAD:refs/heads/main")
+	return gitOutput(t, repo.WorkingPath, "rev-parse", "HEAD")
 }
 
 func gitCmd(t *testing.T, dir string, args ...string) {
@@ -477,6 +574,11 @@ func waitForRunTerminalState(t *testing.T, d *db.DB, runID string) *db.Run {
 // process-spawn-bound Windows runner and made the wait flaky.
 func waitForDaemonReady(t *testing.T, p *paths.Paths) {
 	t.Helper()
+	waitForDaemonReadyOrExit(t, p, nil)
+}
+
+func waitForDaemonReadyOrExit(t *testing.T, p *paths.Paths, exited <-chan error) {
+	t.Helper()
 
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
@@ -489,7 +591,14 @@ func waitForDaemonReady(t *testing.T, p *paths.Paths) {
 				return
 			}
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case err := <-exited:
+			if err != nil {
+				t.Fatalf("daemon at %s exited before ready: %v", p.Socket(), err)
+			}
+			t.Fatalf("daemon at %s exited before ready without error", p.Socket())
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 	t.Fatalf("daemon at %s never became ready", p.Socket())
 }

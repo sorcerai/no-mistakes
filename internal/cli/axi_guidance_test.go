@@ -47,7 +47,7 @@ var canonicalPreserveGateFixPhrases = []string{
 	"every pipeline fix commit",
 }
 
-const canonicalPipelineAgentPrerequisite = "a supported native agent binary, the `agent: cursor` ACP alias, or an explicit `acp:<target>` through `acpx`"
+const canonicalPipelineAgentPrerequisite = "a supported native agent binary, the `agent: cursor` or `agent: devin` ACP alias, or an explicit `acp:<target>` through `acpx`"
 
 const canonicalUnknownBranchRunRelationship = "An explicit `--run <id>` rendered under `run:` while the current branch is unknown (detached `HEAD` or a branch-lookup failure) encodes no branch relationship."
 
@@ -275,4 +275,20 @@ func readAgentsGuide(t *testing.T) string {
 		t.Fatalf("read agents guide %s: %v", path, err)
 	}
 	return string(data)
+}
+
+var canonicalReleasedChecksPassedPhrases = []string{
+	"released",
+	"nothing is left watching the PR",
+	"will not rebase or re-push it",
+	"a fresh `no-mistakes axi run`",
+	"ci.release_after_checks_pass",
+}
+
+func TestReleasedChecksPassedGuidance_SyncedAcrossSurfaces(t *testing.T) {
+	for _, phrase := range canonicalReleasedChecksPassedPhrases {
+		if !strings.Contains(skill.Markdown(), phrase) {
+			t.Errorf("generated skill is missing release guidance %q", phrase)
+		}
+	}
 }

@@ -15,7 +15,7 @@ func TestCIWorkflowRunsTestsOnAllSupportedDesktopPlatforms(t *testing.T) {
 	want := map[string]int{
 		"ubuntu-latest":  1,
 		"macos-latest":   1,
-		"windows-latest": 3,
+		"windows-latest": 12,
 	}
 	if len(got) != len(want) {
 		t.Fatalf("test matrix operating systems = %v, want %v", got, want)
@@ -35,7 +35,7 @@ func TestCIWorkflowUsesRaceTestsOnUnixRunners(t *testing.T) {
 
 	var raceTests []workflowCommand
 	for _, command := range commands {
-		if command.name == "go" && slices.Equal(command.args, []string{"test", "-race", "./..."}) {
+		if command.name == "go" && slices.Equal(command.args, []string{"test", "-race", "-timeout=15m", "./..."}) {
 			raceTests = append(raceTests, command)
 		}
 	}

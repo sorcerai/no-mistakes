@@ -125,6 +125,22 @@ func TestLoadRepo_AgentTimeoutIsNotARepoSetting(t *testing.T) {
 // branch cannot widen or remove the Test-step evidence-agent bound. It is a
 // global-only operator machine setting (config.GlobalConfig,
 // DefaultTestAgentTimeout).
+func TestLoadRepo_WorkingTimeoutIsNotARepoSetting(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".no-mistakes.yaml")
+	data := "agent_working_timeout: \"2h\"\nreview_agent_working_timeout: \"2h\"\ntest_agent_working_timeout: \"2h\"\n"
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadRepo(dir)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Agent != "" || cfg.Commands.Test != "" {
+		t.Fatalf("unrelated repo config fields changed: %#v", cfg)
+	}
+}
+
 func TestLoadRepo_TestAgentTimeoutIsNotARepoSetting(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ".no-mistakes.yaml")
@@ -345,6 +361,49 @@ func TestLoadGlobal_CIRerunTransientFromFile(t *testing.T) {
 	}
 	if *cfg.CI.RerunTransient != 0 {
 		t.Fatalf("global ci.rerun_transient = %d, want 0", *cfg.CI.RerunTransient)
+	}
+}
+
+// ci.remote_only_verification changes what the CI fixer may run, so a pushed
+// branch can neither enable nor disable it: only the trusted default-branch
+// copy or the machine-local config decides.
+func TestEffectiveRepoConfig_CIRemoteOnlyVerificationTrustedOnly(t *testing.T) {
+	const on = "ci:\n  remote_only_verification: true\n"
+	const off = "ci:\n  remote_only_verification: false\n"
+	global, err := LoadGlobalFromBytes([]byte(on))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoOn, err := LoadRepoFromBytes([]byte(on))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoOff, err := LoadRepoFromBytes([]byte(off))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		global  *GlobalConfig
+		pushed  *RepoConfig
+		trusted *RepoConfig
+		want    bool
+	}{
+		{"pushed opt-in ignored without trusted config", DefaultGlobalConfig(), repoOn, nil, false},
+		{"pushed opt-in ignored with trusted config", DefaultGlobalConfig(), repoOn, &RepoConfig{}, false},
+		{"local opt-in survives pushed opt-out", global, repoOff, &RepoConfig{}, true},
+		{"trusted opt-out overrides local opt-in", global, repoOn, repoOff, false},
+		{"trusted opt-in survives pushed opt-out", DefaultGlobalConfig(), repoOff, repoOn, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, allowRepoCommands := range []bool{false, true} {
+				repo := EffectiveRepoConfig(tc.pushed, tc.trusted, allowRepoCommands)
+				got := Merge(tc.global, repo).CI.RemoteOnlyVerification
+				if got != tc.want {
+					t.Errorf("allow_repo_commands=%t: ci.remote_only_verification = %t, want %t", allowRepoCommands, got, tc.want)
+				}
+			}
+		})
 	}
 }
 

@@ -45,6 +45,8 @@ func newOpencodeMessageFailure(e *opencodeMessageError, toolActivity bool) error
 
 func (e *opencodeMessageFailure) StructuredOutputRejected() bool { return e.structured }
 
+func (e *opencodeMessageFailure) TerminalProviderError() bool { return e.terminal }
+
 func (e *opencodeMessageFailure) Error() string {
 	// StructuredOutputError keeps its own wording: the actionable fact is
 	// that opencode already spent its internal retries trying to make the
@@ -105,6 +107,9 @@ func classifyOpencodeTransient(err error) (string, bool) {
 		// as far as running a tool fails closed and the operator decides.
 		// The failure this retry exists for - a provider blip that kills the
 		// turn before the model acts - is untouched by the gate.
+		// Resuming the failed session instead is not a fix: opencode's
+		// message endpoint only appends another user message, so whether the
+		// model re-runs the tool stays its judgement rather than a guarantee.
 		if failure.retryable && !failure.terminal && !failure.toolActivity {
 			return failure.label(), true
 		}
@@ -189,7 +194,9 @@ func (e opencodeToolEvidence) marker() error {
 // replayed in a fresh session: it ran a tool, or nothing available proves it
 // did not.
 func opencodeReplayUnsafe(err error) bool {
-	return errors.Is(err, errOpencodeToolsAlreadyRan) || errors.Is(err, errOpencodeToolActivityUnknown)
+	var failure *opencodeMessageFailure
+	return (errors.As(err, &failure) && failure.toolActivity) ||
+		errors.Is(err, errOpencodeToolsAlreadyRan) || errors.Is(err, errOpencodeToolActivityUnknown)
 }
 
 // resolveOpencodeToolEvidence answers the gate's question from what the

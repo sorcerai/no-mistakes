@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/kunchenguid/no-mistakes/internal/branchsync"
+	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/gate"
 	"github.com/kunchenguid/no-mistakes/internal/git"
+	"github.com/kunchenguid/no-mistakes/internal/integration"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
@@ -147,6 +149,67 @@ func branchOwnership(ctx context.Context, e *env) *branchsync.State {
 	}
 }
 
+// SubmissionReconciliationUpstream resolves the trusted integration base for a private mirror.
+func SubmissionReconciliationUpstream(ctx context.Context, repoPath, defaultBranch, head, requested string) gate.ReconciliationUpstream {
+	var upstreamURL string
+	var err error
+	base := strings.TrimSpace(defaultBranch)
+	if integration.RequestedRemote(ctx) != "" {
+		destination, resolveErr := integration.ResolveRequest(ctx, repoPath)
+		if resolveErr != nil {
+			return gate.ReconciliationUpstream{}
+		}
+		upstreamURL, err = destination.RuntimeURL(ctx, repoPath)
+		base = destination.DefaultBranch
+	} else {
+		upstreamURL, err = git.GetRemoteURL(ctx, repoPath, "origin")
+	}
+	if err != nil || strings.TrimSpace(upstreamURL) == "" {
+		return gate.ReconciliationUpstream{}
+	}
+	if requested = strings.TrimSpace(requested); requested != "" {
+		return gate.ReconciliationUpstream{URL: upstreamURL, BaseBranch: requested}
+	}
+	if base == "" {
+		return gate.ReconciliationUpstream{}
+	}
+	ref := "refs/heads/" + base
+	sha, err := git.LsRemote(ctx, repoPath, upstreamURL, ref)
+	if err != nil || sha == "" {
+		return gate.ReconciliationUpstream{}
+	}
+	if err := git.FetchRemoteRef(ctx, repoPath, upstreamURL, ref, sha); err != nil {
+		return gate.ReconciliationUpstream{}
+	}
+	readConfig := func(commit string) (*config.RepoConfig, error) {
+		entry, err := git.Run(ctx, repoPath, "ls-tree", "--full-tree", commit, "--", ".no-mistakes.yaml")
+		if err != nil {
+			return nil, err
+		}
+		if entry == "" {
+			return &config.RepoConfig{}, nil
+		}
+		content, err := git.ShowFile(ctx, repoPath, commit, ".no-mistakes.yaml")
+		if err != nil {
+			return nil, err
+		}
+		return config.LoadRepoFromBytes([]byte(content))
+	}
+	trusted, err := readConfig(sha)
+	if err != nil {
+		return gate.ReconciliationUpstream{}
+	}
+	pushed, err := readConfig(head)
+	if err != nil {
+		return gate.ReconciliationUpstream{}
+	}
+	effective := config.EffectiveRepoConfig(pushed, trusted, trusted.AllowRepoCommands)
+	if selected := strings.TrimSpace(effective.PR.BaseBranch); selected != "" {
+		return gate.ReconciliationUpstream{URL: upstreamURL, BaseBranch: selected}
+	}
+	return gate.ReconciliationUpstream{URL: upstreamURL, BaseBranch: base}
+}
+
 // trigger starts a fresh run by pushing the caller's HEAD through the gate,
 // falling back to a rerun when the push was a no-op because the gate already
 // holds this commit.
@@ -181,7 +244,10 @@ func trigger(ctx context.Context, e *env, branch, headSHA string, req RunRequest
 			return "", fmt.Errorf("get prior runs for %q: %w", branch, err)
 		}
 	}
-	reconciliation, err := gate.ReconcileStaleBranch(ctx, e.p.RepoDir(e.repo.ID), e.repoPath, branch, submissionHead, "")
+	resolveUpstream := func() gate.ReconciliationUpstream {
+		return SubmissionReconciliationUpstream(ctx, e.repoPath, e.repo.DefaultBranch, submissionHead, "")
+	}
+	reconciliation, err := gate.ReconcileStaleBranch(ctx, e.p.RepoDir(e.repo.ID), e.repoPath, branch, submissionHead, "", resolveUpstream)
 	if err != nil {
 		return "", fmt.Errorf("prepare private mirror for %q: %w", branch, err)
 	}

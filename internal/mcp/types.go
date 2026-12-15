@@ -129,6 +129,11 @@ func NewReceipt(operation, repoPath string, state *axiapi.RunState) *Receipt {
 		r.NextAction = &NextAction{Code: "run"}
 	case state.Terminal:
 		r.State = state.Outcome
+		if r.State == StateChecksPassed {
+			checks := StateChecksPassed
+			r.CI = &checks
+			r.NextAction = &NextAction{Code: "await_human_merge"}
+		}
 		if state.CIOverrideReason != "" {
 			r.Warnings = append(r.Warnings, "A human approved past a live CI failure: "+state.CIOverrideReason)
 		}

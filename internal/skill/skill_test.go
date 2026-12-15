@@ -54,13 +54,14 @@ func TestBodyIncludesGeneratedGateStepGuard(t *testing.T) {
 }
 
 func TestBodyDocumentsTaskFirstFlow(t *testing.T) {
+	// Check the generated, installed skill's guidance contract.
 	md := Markdown()
 	for _, want := range []string{
 		"## Two ways to invoke",
 		"feature branch",
 		"Inspect `git status` before you change or commit anything",
 		"commit only the changes that belong to the user's task",
-		"passing the user's task as your `--intent`",
+		"passing the user's task as explicit intent",
 	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("body should document the task-first flow: missing %q", want)
@@ -68,6 +69,24 @@ func TestBodyDocumentsTaskFirstFlow(t *testing.T) {
 	}
 	if !strings.Contains(md, testguidance.Rule) {
 		t.Errorf("task-first skill missing shared test-quality guidance:\n%s", md)
+	}
+}
+
+// These expectations pin the task-first writing contract, independently of
+// the shared constant used by the renderer. They do not test model behavior.
+func TestBodyDocumentsIndependentTestOracles(t *testing.T) {
+	md := strings.Join(strings.Fields(Markdown()), " ")
+	for _, want := range []string{
+		"Use an independent oracle",
+		"expected result must come from somewhere other than the code under test",
+		"a specification, worked example, published constant, external contract, or independently justified property",
+		"Name the public behavior, the oracle's source, and a plausible wrong behavior the test would reject",
+		"Do not only check your own mocks, compare a result to itself, or copy the implementation's expected-value rule",
+		"External-boundary mocks, constants, snapshots, and computed expectations remain legitimate when they check an independent contract",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("task-first skill missing independent-oracle guidance %q:\n%s", want, md)
+		}
 	}
 }
 
@@ -88,6 +107,36 @@ func TestBodyDocumentsAxiGateGuidance(t *testing.T) {
 	}
 	if strings.Contains(md, "drive it to an outcome with `axi respond`") {
 		t.Errorf("body should not tell agents to resume non-parked runs with axi respond")
+	}
+}
+
+func TestBodyDocumentsBlockingWaiting(t *testing.T) {
+	md := strings.Join(strings.Fields(Markdown()), " ")
+	for _, want := range []string{
+		"Keep the blocking",
+		"`no-mistakes axi run`",
+		"`no-mistakes axi respond`",
+		"background that same call",
+		"When backgrounding, pass a long `--wait`, for example `--wait 6h`",
+		"a backgrounded task notifies its harness when it exits",
+		"a short hold causes repeated wake-ups",
+		"re-run `no-mistakes axi run` to reattach",
+		"Do not poll progress with separate `no-mistakes axi status` calls or sleep loops",
+		"after a wait expiry, a refusal, or during recovery",
+		"never advances past a gate on its own",
+		"on a `gate:`, respond; loop until an `outcome:`",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("installed skill missing blocking-wait guidance %q", want)
+		}
+	}
+	for _, unwanted := range []string{
+		"To check progress without disturbing the run",
+		"use `no-mistakes axi status` from a separate call",
+	} {
+		if strings.Contains(md, unwanted) {
+			t.Errorf("installed skill still recommends status polling: %q", unwanted)
+		}
 	}
 }
 

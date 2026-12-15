@@ -23,7 +23,7 @@ ready.
 branch reaches the configured push target:
 
 - **Before** the code is public, it rebases, runs a structured AI code review, runs baseline tests, gathers user-facing test evidence when intent is available, checks that docs are in sync, runs lint, and only then pushes to the configured target and opens the PR.
-- **After** the push, it watches CI and auto-fixes failures. On GitHub, GitLab, Forgejo, and Azure DevOps it also watches PR mergeability and fixes merge conflicts on the branch.
+- **After** the push, it watches CI and auto-fixes failures. On GitHub, GitLab, Forgejo, Azure DevOps, Cursor Origin, and provider plugins that declare mergeability, it also watches PR mergeability and fixes merge conflicts on the branch.
 - **Throughout**, every step can pause for your approval. You see the findings, pick what to fix, and decide when to ship.
 
 The whole thing runs in a disposable worktree. Your working directory is never
@@ -37,8 +37,8 @@ touched, so you can keep coding while the pipeline runs.
 - `git push origin` still behaves exactly like normal Git.
 - `git push no-mistakes` is an explicit signal that this branch should go
   through the full gate.
-- For GitHub fork contributions, the configured push target can be your fork
-  while `origin` stays pointed at the parent repository used for the PR base.
+- For GitHub fork contributions, see [Push](/no-mistakes/reference/pipeline-steps/#push)
+  and [PR routing](/no-mistakes/reference/pipeline-steps/#pr).
 
 That design matters for trust. The tool is not trying to hide Git from you. It
 is trying to make one deliberate path mean something consistent.
@@ -72,7 +72,7 @@ When a branch passes the gate, it means:
 ## What you get
 
 - A fixed, opinionated core pipeline: `intent → rebase → review → test → document → lint → push → pr → ci`. Repositories can add [command gates](/no-mistakes/reference/repo-config/#gates) after selected core steps, but cannot remove or reorder those steps.
-- Choice of agent: `claude`, `codex`, `grok`, `rovodev`, `opencode`, `pi`, `copilot`, `antigravity`, or `cursor` / `acp:<target>` via `acpx`, with per-repo override and ordered fallbacks; every gate requires a runnable configured pipeline agent.
+- Choice of agent: `claude`, `codex`, `grok`, `rovodev`, `opencode`, `pi`, `copilot`, `antigravity`, or `cursor` / `devin` / `acp:<target>` via `acpx`, with per-repo override and ordered fallbacks; every gate requires a runnable configured pipeline agent.
 - A TUI to watch, approve, fix, skip, or abort any step.
 - A `/no-mistakes` agent skill so a coding agent can do a task and gate it, or gate existing committed work, backed by a non-interactive `no-mistakes axi` interface.
 - An [MCP gateway](/no-mistakes/guides/mcp/) (`no-mistakes mcp serve --stdio`) so ChatGPT, Hermes, or other agent surfaces can deliver changes through the gate instead of writing to GitHub directly.
