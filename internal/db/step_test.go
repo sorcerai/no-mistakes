@@ -22,6 +22,9 @@ func TestAutomaticSkipReasonMigration(t *testing.T) {
 	if _, err := d.sql.Exec("ALTER TABLE step_results DROP COLUMN skip_reason"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := d.sql.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatalf("reset schema version: %v", err)
+	}
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}

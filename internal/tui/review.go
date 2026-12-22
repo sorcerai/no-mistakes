@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -431,7 +432,7 @@ func renderParsedFindingsHeight(f *findings, width int, cursor int, selected map
 		return fullContent, fullFooter
 	}
 
-	for visible := len(f.Items); visible >= 1; visible-- {
+	window := func(visible int) (string, string) {
 		start := cursor - visible/2
 		if start < 0 {
 			start = 0
@@ -444,10 +445,16 @@ func renderParsedFindingsHeight(f *findings, width int, cursor int, selected map
 				start = 0
 			}
 		}
-		content, footer := renderFindingsRange(f, width, cursor, selected, start, end)
-		if lipgloss.Height(content) <= maxLines {
-			return content, footer
-		}
+		return renderFindingsRange(f, width, cursor, selected, start, end)
+	}
+	// Each window contains every smaller one, so height only grows with
+	// visible: binary search for the largest window that fits.
+	fits := sort.Search(len(f.Items), func(i int) bool {
+		content, _ := window(i + 1)
+		return lipgloss.Height(content) > maxLines
+	})
+	if fits > 0 {
+		return window(fits)
 	}
 
 	content, footer := renderFindingsRange(f, width, cursor, selected, cursor, cursor+1)

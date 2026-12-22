@@ -350,6 +350,9 @@ func TestOpenMigratesAgentInvocationsAndParkedMS(t *testing.T) {
 	if _, err := d.sql.Exec(`ALTER TABLE runs DROP COLUMN parked_ms`); err != nil {
 		t.Fatalf("drop column: %v", err)
 	}
+	if _, err := d.sql.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatalf("reset schema version: %v", err)
+	}
 	if err := d.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
@@ -401,6 +404,9 @@ func TestOpenMigratesSessionFidelityColumns(t *testing.T) {
 		if _, err := d.sql.Exec(`ALTER TABLE agent_invocations DROP COLUMN ` + col); err != nil {
 			t.Fatalf("drop %s: %v", col, err)
 		}
+	}
+	if _, err := d.sql.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatalf("reset schema version: %v", err)
 	}
 	if _, err := d.sql.Exec(`INSERT INTO agent_invocations
 		(id, run_id, step_name, round, purpose, agent, model, session_mode, session_key, exit_status, failure_category, started_at, completed_at, duration_ms, input_tokens, output_tokens, cache_read_tokens)

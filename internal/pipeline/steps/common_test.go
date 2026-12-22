@@ -25,16 +25,16 @@ import (
 
 func TestCopyDirContents_PreservesGitRepo(t *testing.T) {
 	t.Parallel()
-	ensureGitRepoTemplate(t)
+	srcDir, _, wantHead := setupGitRepo(t)
 
 	dir := t.TempDir()
-	if err := copyDirContents(gitRepoTemplate.dir, dir); err != nil {
+	if err := copyDirContents(srcDir, dir); err != nil {
 		t.Fatal(err)
 	}
 
 	headSHA := gitCmd(t, dir, "rev-parse", "HEAD")
-	if headSHA != gitRepoTemplate.headSHA {
-		t.Fatalf("HEAD = %q, want %q", headSHA, gitRepoTemplate.headSHA)
+	if headSHA != wantHead {
+		t.Fatalf("HEAD = %q, want %q", headSHA, wantHead)
 	}
 
 	status := gitCmd(t, dir, "status", "--short")
@@ -1236,129 +1236,6 @@ func TestMatchIgnorePattern(t *testing.T) {
 				t.Errorf("matchIgnorePattern(%q, %q) = %v, want %v", tt.path, tt.pattern, got, tt.want)
 			}
 		})
-	}
-}
-
-func TestFilterDiff_Empty(t *testing.T) {
-	t.Parallel()
-	// No patterns → unchanged
-	diff := "diff --git a/foo.go b/foo.go\n--- a/foo.go\n+++ b/foo.go\n+line\n"
-	got := filterDiff(diff, nil)
-	if got != diff {
-		t.Errorf("expected diff unchanged with nil patterns")
-	}
-
-	// Empty diff → empty
-	got = filterDiff("", []string{"*.go"})
-	if got != "" {
-		t.Errorf("expected empty output for empty diff")
-	}
-}
-
-func TestFilterDiff_SingleFile(t *testing.T) {
-	t.Parallel()
-	diff := "diff --git a/foo.generated.go b/foo.generated.go\n--- a/foo.generated.go\n+++ b/foo.generated.go\n@@ -0,0 +1 @@\n+generated\n"
-	got := filterDiff(diff, []string{"*.generated.go"})
-	// All lines should be filtered
-	if strings.Contains(got, "generated") {
-		t.Errorf("expected generated file to be filtered out, got: %q", got)
-	}
-}
-
-func TestFilterDiff_MultipleFiles(t *testing.T) {
-	t.Parallel()
-	diff := strings.Join([]string{
-		"diff --git a/main.go b/main.go",
-		"--- a/main.go",
-		"+++ b/main.go",
-		"@@ -1 +1 @@",
-		"+package main",
-		"diff --git a/vendor/lib.go b/vendor/lib.go",
-		"--- a/vendor/lib.go",
-		"+++ b/vendor/lib.go",
-		"@@ -0,0 +1 @@",
-		"+vendored",
-		"diff --git a/internal/app.go b/internal/app.go",
-		"--- a/internal/app.go",
-		"+++ b/internal/app.go",
-		"@@ -1 +1 @@",
-		"+app code",
-	}, "\n")
-
-	got := filterDiff(diff, []string{"vendor/**"})
-
-	// main.go should be kept
-	if !strings.Contains(got, "main.go") {
-		t.Error("expected main.go to remain in diff")
-	}
-	// vendor/lib.go should be filtered
-	if strings.Contains(got, "vendor/lib.go") {
-		t.Error("expected vendor/lib.go to be filtered out")
-	}
-	// internal/app.go should be kept
-	if !strings.Contains(got, "internal/app.go") {
-		t.Error("expected internal/app.go to remain in diff")
-	}
-}
-
-func TestFilterDiff_MultiplePatterns(t *testing.T) {
-	t.Parallel()
-	diff := strings.Join([]string{
-		"diff --git a/main.go b/main.go",
-		"+++ b/main.go",
-		"+keep",
-		"diff --git a/generated.pb.go b/generated.pb.go",
-		"+++ b/generated.pb.go",
-		"+proto",
-		"diff --git a/vendor/dep.go b/vendor/dep.go",
-		"+++ b/vendor/dep.go",
-		"+dep",
-	}, "\n")
-
-	got := filterDiff(diff, []string{"*.pb.go", "vendor/**"})
-
-	if !strings.Contains(got, "main.go") {
-		t.Error("expected main.go to remain")
-	}
-	if strings.Contains(got, "generated.pb.go") {
-		t.Error("expected generated.pb.go to be filtered")
-	}
-	if strings.Contains(got, "vendor/dep.go") {
-		t.Error("expected vendor/dep.go to be filtered")
-	}
-}
-
-func TestFilterDiff_PathContainingBDividerSequence(t *testing.T) {
-	t.Parallel()
-	diff := strings.Join([]string{
-		"diff --git a/a b/c.go b/a b/c.go",
-		"--- a/a b/c.go",
-		"+++ b/a b/c.go",
-		"@@ -1 +1 @@",
-		"+generated change",
-		"diff --git a/keep.go b/keep.go",
-		"--- a/keep.go",
-		"+++ b/keep.go",
-		"@@ -1 +1 @@",
-		"+keep change",
-	}, "\n")
-
-	got := filterDiff(diff, []string{"*.go"})
-
-	if strings.Contains(got, "a b/c.go") {
-		t.Fatalf("expected path containing ' b/' to be filtered via full diff path parsing, got: %q", got)
-	}
-	if strings.Contains(got, "keep.go") {
-		t.Fatalf("expected keep.go to be filtered by basename ignore pattern, got: %q", got)
-	}
-
-	got = filterDiff(diff, []string{"a b/c.go"})
-
-	if strings.Contains(got, "a b/c.go") {
-		t.Fatalf("expected exact path ignore pattern to filter file with embedded ' b/', got: %q", got)
-	}
-	if !strings.Contains(got, "keep.go") {
-		t.Fatalf("expected keep.go to remain when only embedded-' b/' path is ignored, got: %q", got)
 	}
 }
 

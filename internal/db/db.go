@@ -34,13 +34,31 @@ func Open(path string) (*DB, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("migrate db: %w", err)
 	}
-	for _, stmt := range migrationStatements {
-		if _, err := sqlDB.Exec(stmt); err != nil && !isDuplicateColumnErr(err) {
-			sqlDB.Close()
-			return nil, fmt.Errorf("migrate db: %w", err)
-		}
+	if err := migrate(sqlDB); err != nil {
+		sqlDB.Close()
+		return nil, fmt.Errorf("migrate db: %w", err)
 	}
 	return &DB{sql: sqlDB}, nil
+}
+
+// migrate applies migrationStatements unless user_version shows this database
+// already has them all. Databases from before versioning report 0. The version
+// is written last, so an interrupted migration is retried on the next open.
+func migrate(sqlDB *sql.DB) error {
+	var version int
+	if err := sqlDB.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version >= len(migrationStatements) {
+		return nil
+	}
+	for _, stmt := range migrationStatements {
+		if _, err := sqlDB.Exec(stmt); err != nil && !isDuplicateColumnErr(err) {
+			return err
+		}
+	}
+	_, err := sqlDB.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, len(migrationStatements)))
+	return err
 }
 
 // OpenReadOnly opens an existing database without creating or migrating it.
@@ -64,7 +82,7 @@ func OpenReadOnly(path string) (*DB, error) {
 
 // isDuplicateColumnErr reports whether err is SQLite's "duplicate column name"
 // error, which ALTER TABLE ADD COLUMN emits when the column already exists.
-// Treating this as a no-op keeps migrations idempotent without a version table.
+// Treating this as a no-op keeps migrations idempotent when they are re-run.
 func isDuplicateColumnErr(err error) bool {
 	if err == nil {
 		return false

@@ -203,6 +203,8 @@ CREATE TABLE IF NOT EXISTS uncertified_pipeline_ranges (
 // migrationStatements hold additive schema changes applied to databases that
 // were created before the referenced columns existed. Each statement must be
 // idempotent via its error being tolerated when the column already exists.
+// The statement count is the schema version (see migrate), so only ever add
+// statements: removing or replacing one would leave existing databases behind.
 var migrationStatements = []string{
 	`ALTER TABLE repos ADD COLUMN fork_url TEXT`,
 	`ALTER TABLE step_rounds ADD COLUMN selected_finding_ids TEXT`,

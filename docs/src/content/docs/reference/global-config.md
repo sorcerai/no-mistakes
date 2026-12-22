@@ -279,7 +279,7 @@ normal `agent` selection and fallback chain; other pipeline steps are unchanged.
 review_agents:
   reviewer:
     agent: pi
-    model: anthropic-vertex/claude-opus-4-8
+    model: anthropic-vertex/claude-opus-5-6
     effort: max
   fixer:
     agent: pi

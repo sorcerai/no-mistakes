@@ -62,6 +62,40 @@ func TestOpenReadOnlyRequiresExistingDBAndDoesNotMigrate(t *testing.T) {
 	}
 }
 
+func TestOpenSkipsMigrationsAtCurrentVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.sqlite")
+	d, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	// A dropped column at the current version stays dropped only if the
+	// migrations are skipped.
+	if _, err := d.sql.Exec(`ALTER TABLE runs DROP COLUMN parked_ms`); err != nil {
+		t.Fatalf("drop column: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	d, err = Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer d.Close()
+	var version, columns int
+	if err := d.sql.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != len(migrationStatements) {
+		t.Fatalf("user_version = %d, want %d", version, len(migrationStatements))
+	}
+	if err := d.sql.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name = 'parked_ms'`).Scan(&columns); err != nil {
+		t.Fatal(err)
+	}
+	if columns != 0 {
+		t.Fatal("migrations re-ran on a database already at the current version")
+	}
+}
+
 func TestOpenCreatesSchema(t *testing.T) {
 	d := openTestDB(t)
 	// verify tables exist by querying them
